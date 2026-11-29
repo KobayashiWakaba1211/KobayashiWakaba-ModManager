@@ -2164,6 +2164,7 @@ body.char-dragging .char-card:hover { transform: none; }
 }
 
 .persist-desc { font-size: 13px; color: var(--text-dim); line-height: 1.7; margin-bottom: 14px; }
+.pak-path-hints { display: grid; gap: 4px; margin-top: 12px; }
 .aurora-download-link { color: var(--text-dim); text-decoration: underline; text-underline-offset: 3px; }
 .aurora-download-link:hover { color: var(--text); }
 .neverness-intro-overlay { z-index: 2000; }

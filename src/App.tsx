@@ -5014,7 +5014,7 @@ function MarketView({
       )}
       {pakInstall && <ImportDialog
         items={[{ path: pakInstall.file.filename, name: pakInstall.detail.name.replace(/[\\/:*?"<>|]/g, "_").replace(/[. ]+$/, "") || "Mod", character: pakInstall.character, size: 0 }]}
-        characters={Array.from(new Set([...(BUILTIN_COVERS.neverness || []), "赤子", ...groups.map((g) => g.name)]))}
+        characters={Array.from(new Set([...(BUILTIN_COVERS.neverness || []), ...groups.map((g) => g.name)]))}
         busy={false}
         pakMode
         onCancel={() => setPakInstall(null)}
@@ -6094,7 +6094,7 @@ function SettingsView({
       <div className="view-header">
         <div>
           <h2>系统设置</h2>
-          <div className="subtitle">当前游戏、下载与 Persist Bridge 配置</div>
+          <div className="subtitle">{activeGameId === "neverness" ? "当前游戏与下载配置" : "当前游戏、下载与 Persist Bridge 配置"}</div>
         </div>
       </div>
 
@@ -6127,7 +6127,12 @@ function SettingsView({
             <div className="persist-row download-dir-row"><span className="download-dir-label">游戏根目录：<strong className="download-dir-path" title={pakRoot}>{pakRoot || "（尚未设置）"}</strong></span><button className="panel-btn" onClick={async () => { const path = await open({ directory: true, multiple: false }); if (typeof path === "string") onPakRootChange(path); }}>📁 选择</button></div>
             <div className="persist-row download-dir-row"><span className="download-dir-label">生效目录（自动推算）：<strong className="download-dir-path" title={pakActive}>{pakActive || "（请先选择游戏根目录）"}</strong></span></div>
             <div className="persist-row download-dir-row"><span className="download-dir-label">停用目录：<strong className="download-dir-path" title={pakDisabled}>{pakDisabled || "（尚未设置）"}</strong></span><button className="panel-btn" onClick={async () => { const path = await open({ directory: true, multiple: false }); if (typeof path === "string") onPakDisabledChange(path); }}>📁 选择</button></div>
-            <p className="persist-desc">请选择包含名称带 Launcher 的 exe 文件的游戏根目录，生效目录按 Client\WindowsNoEditor\HT\Content\Paks\MOD 推算；请选择与之互不包含的现有停用目录。缺少生效目录时不会自动创建。原有启动程序配置保留，根目录设置暂不改变启动方式。</p>
+            <div className="persist-desc pak-path-hints">
+              <div>游戏根目录：请选择游戏安装根目录，即 NTELauncher.exe 所在的文件夹。不同服务器的启动程序名称可能不同，但名称中应包含 Launcher。</div>
+              <div>生效目录：无需填写，根据游戏根目录自动推算；目录不存在时不会自动创建。</div>
+              <div>停用目录：请选择已存在的文件夹，且不能与生效目录相同或互相包含，此为必须项，异环 PAK MOD 的禁用需要将 MOD 移出生效目录。</div>
+              <div>启动方式：修改游戏根目录不会改变启动设置，请单独配置 Aurora Launcher。</div>
+            </div>
             {pakPathError && <p role="alert">{pakPathError}</p>}
           </>}
           {activeGameId !== "neverness" && <p className="persist-desc">
@@ -6231,7 +6236,7 @@ function SettingsView({
         </div>
       </div>
 
-      <div className="settings-section">
+      {activeGameId !== "neverness" && <div className="settings-section">
         <h3 className="settings-section-title">Persist Bridge</h3>
         <div className="persist-card">
           <div className="persist-row">
@@ -6280,7 +6285,7 @@ function SettingsView({
 
         <button className="clear-cache" onClick={onClearPersist}>🧹 清空 Persist 缓存</button>
         </div>
-      </div>
+      </div>}
 
       <OverlayHotkeyCard />
     </div>
@@ -6434,6 +6439,7 @@ function NevernessCharactersView({ skinsCatalog, cardSize, active, disabled, pat
   const [editingPakNote, setEditingPakNote] = useState(false);
   const [pakNoteDraft, setPakNoteDraft] = useState("");
   const [pakCoverBust, setPakCoverBust] = useState(0);
+  const [pakHotkeys, setPakHotkeys] = useState<{ description: string; key: string }[] | null>(null);
   const [pakViewMode, setPakViewMode] = useState<"list" | "gallery">(() => localStorage.getItem("qaqm.viewMode") === "gallery" ? "gallery" : "list");
   const [pakSort, setPakSort] = useState<"name" | "status" | "time" | "custom">("name");
   const [pakSections, setPakSections] = useState<CharacterSection[]>([]);
@@ -6450,25 +6456,22 @@ function NevernessCharactersView({ skinsCatalog, cardSize, active, disabled, pat
     try { const stored = JSON.parse(localStorage.getItem(`emm.pak.order.${selected}`) || "[]"); setPakOrder(Array.isArray(stored) ? stored.filter((x): x is string => typeof x === "string") : []); } catch { setPakOrder([]); }
     return () => { alive = false; };
   }, [selected]);
-  const [extraCharacters, setExtraCharacters] = useState<string[]>(() => {
-    try { const value = JSON.parse(localStorage.getItem("emm.pak.characters") || "[]"); return Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : []; } catch { return []; }
-  });
-  const [characterRenames, setCharacterRenames] = useState<Record<string, string>>({});
+  const [characterFolders, setCharacterFolders] = useState<string[]>([]);
   const [characterCovers, setCharacterCovers] = useState<Set<string>>(new Set());
   const revision = useRef(0);
 
   async function refresh(a = active, d = disabled) {
     const version = ++revision.current;
-    if (!a || !d) { setEntries([]); return; }
+    if (!a || !d) { setEntries([]); setCharacterFolders([]); return; }
     try {
-      const [result, renames, covers] = await Promise.all([
+      const [result, folders, covers] = await Promise.all([
         invoke<PakEntry[]>("pak_scan", { active: a, disabled: d }),
-        invoke<Record<string, string>>("pak_character_renames"),
+        invoke<string[]>("pak_list_characters", { active: a, disabled: d }),
         invoke<string[]>("pak_character_covers", { active: a, disabled: d }),
       ]);
-      if (version === revision.current) { setEntries(result); setCharacterRenames(renames); setCharacterCovers(new Set(covers)); setError(""); }
+      if (version === revision.current) { setEntries(result); setCharacterFolders(folders); setCharacterCovers(new Set(covers)); setError(""); }
     } catch (e) {
-      if (version === revision.current) { setEntries([]); setError(String(e)); }
+      if (version === revision.current) { setEntries([]); setCharacterFolders([]); setError(String(e)); }
     }
   }
   useEffect(() => { void refresh(); return () => { revision.current++; }; }, [active, disabled]);
@@ -6538,7 +6541,7 @@ function NevernessCharactersView({ skinsCatalog, cardSize, active, disabled, pat
     } catch (e) { setError(String(e)); }
     finally { setBusy(false); }
   }
-  const names = Array.from(new Set([...(BUILTIN_COVERS.neverness || []), "赤子", ...extraCharacters, ...entries.map((e) => e.character)].map((name) => characterRenames[name] || name))).sort((a, b) => a.localeCompare(b, "zh-CN"));
+  const names = [...characterFolders].sort((a, b) => a.localeCompare(b, "zh-CN"));
   const pakGroups: CharacterGroup[] = names.map((name) => {
     const mods = entries.filter((entry) => entry.character === name).map((entry): ModEntry => ({ name: entry.name, character: name, folder_name: entry.name, enabled: entry.enabled, rel_path: `${name}/${entry.name}`, has_cover: false, cover: "", modified: 0, hashes: [] }));
     return { name, mods, cover: characterCovers.has(name) ? "_cover.png" : "", enabled_count: mods.filter((mod) => mod.enabled).length, total_count: mods.length, pinyin: "", pinyin_initials: "" };
@@ -6553,6 +6556,15 @@ function NevernessCharactersView({ skinsCatalog, cardSize, active, disabled, pat
   });
   const detailEntry = selectedEntries.find((e) => `${e.name}/${e.enabled}` === selectedMod);
   useEffect(() => { setEditingPakNote(false); setPakNoteDraft(""); }, [selectedMod, selected]);
+  useEffect(() => {
+    setPakHotkeys(null);
+    if (!detailEntry || detailEntry.conflict) return;
+    let alive = true;
+    invoke<{ description: string; key: string }[]>("pak_get_hotkeys", {
+      active, disabled, character: detailEntry.character, name: detailEntry.name, enabled: detailEntry.enabled,
+    }).then((keys) => { if (alive) setPakHotkeys(keys); }).catch(() => { if (alive) setPakHotkeys([]); });
+    return () => { alive = false; };
+  }, [active, disabled, selected, selectedMod, detailEntry?.conflict, pakCoverBust]);
   async function savePakCover(entry: PakEntry, blob: Blob) {
     if (busy || entry.conflict) return;
     if (blob.size > 20 * 1024 * 1024) { setError("图片不能超过 20 MiB"); return; }
@@ -6617,7 +6629,7 @@ function NevernessCharactersView({ skinsCatalog, cardSize, active, disabled, pat
         <div className="detail-drop-hint"><span className="drop-icon">📁</span><span>点击右上角「导入 Mod」或拖入已解压的 Mod 文件夹</span></div>
       </div>
     </div>
-    <div className="detail-panel">{detailEntry ? <><div className="detail-preview">{detailEntry.cover ? <Cover key={`${selectedMod}-${pakCoverBust}`} basePath={detailEntry.enabled ? active : disabled} character={detailEntry.character} cover={`${detailEntry.name}/${detailEntry.cover}`} bust={pakCoverBust} /> : <span className="preview-placeholder">选择图片 / Ctrl+V 粘贴设置预览图</span>}<div className="preview-overlay"><span>点击“选择图片”或 Ctrl+V 粘贴</span></div></div><div className="detail-title-row"><h3 className="detail-title">{detailEntry.name}</h3><label className="panel-btn">选择图片<input type="file" accept="image/png,image/jpeg,image/webp" hidden onChange={(e) => { const file = e.target.files?.[0]; if (file) void savePakCover(detailEntry, file); e.target.value = ""; }} /></label></div><div className="panel-box"><div className="panel-box-row"><div className="panel-box-head"><span className="panel-box-title">外观分区</span><span className="panel-box-hint">仅用于整理，不改变启用状态</span></div><select className="panel-select" value={pakAssignments[`${selected}/${detailEntry.name}`] || "base"} onChange={(e) => { const sectionId = e.target.value; const key = `${selected}/${detailEntry.name}`; void invoke("set_mod_section", { character: selected, modName: detailEntry.name, sectionId }).then(() => setPakAssignments((prev) => ({ ...prev, [key]: sectionId }))).catch((err) => setError(String(err))); }}><option value="base">原角色</option>{officialPakSkins.map((skin) => <option key={skin.sectionId} value={skin.sectionId}>{skin.nameZh}</option>)}{pakSections.map((section) => <option key={section.id} value={section.id}>{section.name}</option>)}</select></div></div><div className="detail-status"><span className={`status-dot ${detailEntry.enabled ? "on" : "off"}`} />{detailEntry.enabled ? "生效目录" : "停用目录"}</div><div className="panel-box note-box"><div className="panel-box-row"><div className="panel-box-head"><span className="panel-box-title">📝 备注</span><button className="panel-link-btn" disabled={busy || detailEntry.conflict} onClick={() => { setPakNoteDraft(pakNotes[`${selected}/${detailEntry.name}`] || ""); setEditingPakNote(true); }}>{pakNotes[`${selected}/${detailEntry.name}`] ? "编辑" : "添加"}</button></div>{editingPakNote ? <div className="note-editor"><textarea className="note-textarea" autoFocus placeholder="点击添加备注..." value={pakNoteDraft} onChange={(e) => setPakNoteDraft(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) void savePakNote(detailEntry); }} /><div className="note-editor-actions"><button className="panel-link-btn" disabled={busy} onClick={() => void savePakNote(detailEntry)}>保存</button><button className="panel-link-btn dim" disabled={busy} onClick={() => setEditingPakNote(false)}>取消</button></div></div> : <div className={`note-text ${pakNotes[`${selected}/${detailEntry.name}`] ? "" : "note-empty"}`} onClick={() => { if (!busy && !detailEntry.conflict) { setPakNoteDraft(pakNotes[`${selected}/${detailEntry.name}`] || ""); setEditingPakNote(true); } }}>{pakNotes[`${selected}/${detailEntry.name}`] || "点击添加备注..."}</div>}</div></div><button className="panel-btn" disabled={busy || detailEntry.conflict} onClick={() => { setError(""); void invoke("pak_open_folder", { active, disabled, character: detailEntry.character, name: detailEntry.name, enabled: detailEntry.enabled }).catch((err) => setError(`打开文件夹失败：${String(err)}`)); }}>📁 打开 Mod 文件夹</button><button className="panel-btn delete" disabled={busy || detailEntry.conflict} onClick={() => { setError(""); setDeletingPak(detailEntry); }}>🗑 删除</button></> : <div className="empty-hint">选择一个 Mod 查看详情</div>}</div>
+    <div className="detail-panel">{detailEntry ? <><div className="detail-preview">{detailEntry.cover ? <Cover key={`${selectedMod}-${pakCoverBust}`} basePath={detailEntry.enabled ? active : disabled} character={detailEntry.character} cover={`${detailEntry.name}/${detailEntry.cover}`} bust={pakCoverBust} /> : <span className="preview-placeholder">选择图片 / Ctrl+V 粘贴设置预览图</span>}<div className="preview-overlay"><span>点击“选择图片”或 Ctrl+V 粘贴</span></div></div><div className="detail-title-row"><h3 className="detail-title">{detailEntry.name}</h3><label className="panel-btn">选择图片<input type="file" accept="image/png,image/jpeg,image/webp" hidden onChange={(e) => { const file = e.target.files?.[0]; if (file) void savePakCover(detailEntry, file); e.target.value = ""; }} /></label></div><div className="panel-box"><div className="panel-box-row"><div className="panel-box-head"><span className="panel-box-title">外观分区</span><span className="panel-box-hint">仅用于整理，不改变启用状态</span></div><select className="panel-select" value={pakAssignments[`${selected}/${detailEntry.name}`] || "base"} onChange={(e) => { const sectionId = e.target.value; const key = `${selected}/${detailEntry.name}`; void invoke("set_mod_section", { character: selected, modName: detailEntry.name, sectionId }).then(() => setPakAssignments((prev) => ({ ...prev, [key]: sectionId }))).catch((err) => setError(String(err))); }}><option value="base">原角色</option>{officialPakSkins.map((skin) => <option key={skin.sectionId} value={skin.sectionId}>{skin.nameZh}</option>)}{pakSections.map((section) => <option key={section.id} value={section.id}>{section.name}</option>)}</select></div></div><div className="detail-status"><span className={`status-dot ${detailEntry.enabled ? "on" : "off"}`} />{detailEntry.enabled ? "生效目录" : "停用目录"}</div><div className="panel-box note-box"><div className="panel-box-row"><div className="panel-box-head"><span className="panel-box-title">📝 备注</span><button className="panel-link-btn" disabled={busy || detailEntry.conflict} onClick={() => { setPakNoteDraft(pakNotes[`${selected}/${detailEntry.name}`] || ""); setEditingPakNote(true); }}>{pakNotes[`${selected}/${detailEntry.name}`] ? "编辑" : "添加"}</button></div>{editingPakNote ? <div className="note-editor"><textarea className="note-textarea" autoFocus placeholder="点击添加备注..." value={pakNoteDraft} onChange={(e) => setPakNoteDraft(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) void savePakNote(detailEntry); }} /><div className="note-editor-actions"><button className="panel-link-btn" disabled={busy} onClick={() => void savePakNote(detailEntry)}>保存</button><button className="panel-link-btn dim" disabled={busy} onClick={() => setEditingPakNote(false)}>取消</button></div></div> : <div className={`note-text ${pakNotes[`${selected}/${detailEntry.name}`] ? "" : "note-empty"}`} onClick={() => { if (!busy && !detailEntry.conflict) { setPakNoteDraft(pakNotes[`${selected}/${detailEntry.name}`] || ""); setEditingPakNote(true); } }}>{pakNotes[`${selected}/${detailEntry.name}`] || "点击添加备注..."}</div>}</div></div><div className="panel-box hk-box"><div className="panel-box-row"><div className="panel-box-head"><span className="panel-box-title">⌨ 切换按键</span><button className="panel-icon-btn" title="重新检测按键" onClick={() => setPakCoverBust(Date.now())}>🔄</button></div><div className="hk-list">{detailEntry.conflict ? <div className="hk-empty">请先处理同名冲突</div> : pakHotkeys === null ? <div className="hk-empty">检测中…</div> : pakHotkeys.length ? pakHotkeys.map((hk) => <div className="hk-row" key={`${hk.description}/${hk.key}`}><span className="hk-name">{hk.description}</span><span className="hk-right"><span className="keycap">{hk.key}</span></span></div>) : <div className="hk-empty">未检测到切换按键</div>}</div></div></div><button className="panel-btn" disabled={busy || detailEntry.conflict} onClick={() => { setError(""); void invoke("pak_open_folder", { active, disabled, character: detailEntry.character, name: detailEntry.name, enabled: detailEntry.enabled }).catch((err) => setError(`打开文件夹失败：${String(err)}`)); }}>📁 打开 Mod 文件夹</button><button className="panel-btn delete" disabled={busy || detailEntry.conflict} onClick={() => { setError(""); setDeletingPak(detailEntry); }}>🗑 删除</button></> : <div className="empty-hint">选择一个 Mod 查看详情</div>}</div>
     {deletingPak && <div className="modal-overlay" onClick={() => { if (!busy) setDeletingPak(null); }}><div className="confirm-modal" onClick={(e) => e.stopPropagation()}><div className="confirm-icon">⚠️</div><h3 className="confirm-title">确认删除</h3><p className="confirm-text">将「{deletingPak.name}」整个文件夹移入回收站？</p><p className="confirm-text">位置：{deletingPak.enabled ? active : disabled}\\{deletingPak.character}\\{deletingPak.name}</p><p className="hint">包含文件夹内所有文件。回收站不可用或空间不足时操作可能失败；不会改为永久删除。</p>{error && <p role="alert">{error}</p>}<div className="confirm-actions"><button className="confirm-primary" disabled={busy} onClick={() => void deletePak()}>{busy ? "处理中…" : "移入回收站"}</button><button className="confirm-cancel" disabled={busy} onClick={() => setDeletingPak(null)}>取消</button></div></div></div>}
     {importSource && <ImportDialog key={importSource} items={importList} characters={names} busy={busy} pakMode error={error} onCancel={() => { if (!busy) { setImportSource(""); setImportList([]); setError(""); } }} onConfirm={(list) => void importFolder(list)} />}
   </div>;
@@ -6625,16 +6637,15 @@ function NevernessCharactersView({ skinsCatalog, cardSize, active, disabled, pat
     if (names.some((name) => name.toLocaleLowerCase() === newName.toLocaleLowerCase())) { setError("角色名称已存在"); return; }
     try {
       await invoke("pak_rename_character", { active, disabled, oldName, newName });
-      const next = extraCharacters.map((name) => name === oldName ? newName : name);
-      localStorage.setItem("emm.pak.characters", JSON.stringify(next)); setExtraCharacters(next);
       const oldOrder = localStorage.getItem(`emm.pak.order.${oldName}`);
       if (oldOrder && !localStorage.getItem(`emm.pak.order.${newName}`)) localStorage.setItem(`emm.pak.order.${newName}`, oldOrder);
       await refresh();
     } catch (e) { setError(`角色重命名失败：${String(e)}`); }
   })(); }} onAddCharacter={(name) => {
     if (!name.trim() || names.some((existing) => existing.toLocaleLowerCase() === name.toLocaleLowerCase())) { setError("角色名称为空或已存在"); return; }
-    const next = [...extraCharacters, name.trim()];
-    try { localStorage.setItem("emm.pak.characters", JSON.stringify(next)); setExtraCharacters(next); setError(""); } catch (e) { setError(`保存角色失败：${String(e)}`); }
+    void invoke("pak_add_character", { active, disabled, name: name.trim() })
+      .then(() => refresh())
+      .catch((e) => setError(`创建角色失败：${String(e)}`));
   }} onPickArchives={() => void chooseImport()} onOpenPack={() => {}} onRefreshAll={() => void refresh()} cardSize={cardSize} updateKeys={updateKeys} checkingUpdates={checkingUpdates} onCheckUpdates={onCheckUpdates} pakMode />
   {(!active || !disabled || pathError) && <p className="hint">{pathError || "请先在系统设置中配置游戏根目录和停用目录。"} <button onClick={onSettings}>去系统设置</button></p>}
   {error && !importSource && <p role="alert">{error}</p>}

@@ -1761,6 +1761,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             pak::pak_active_path,
             pak::pak_scan,
+            pak::pak_list_characters,
+            pak::pak_add_character,
+            pak::pak_get_hotkeys,
             pak::pak_character_renames,
             pak::pak_character_covers,
             pak::pak_set_character_cover,

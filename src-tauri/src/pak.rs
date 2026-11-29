@@ -7,6 +7,177 @@ pub struct PakEntry { pub character: String, pub name: String, pub enabled: bool
 
 static PAK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// 从 PAK 资源中的可读线索推测的切换按键。
+#[derive(Clone, Debug, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PakHotkey {
+    pub description: String,
+    pub key: String,
+}
+
+fn recognized_key(value: &str) -> Option<String> {
+    let key = value.trim();
+    let display = match key.to_ascii_lowercase().as_str() {
+        "left" => "←", "right" => "→", "up" => "↑", "down" => "↓",
+        "slash" => "/", "spacebar" | "space" => "Space",
+        "pageup" => "PageUp", "pagedown" => "PageDown", "home" => "Home",
+        "end" => "End", "insert" => "Insert", "delete" => "Delete",
+        other if other.len() == 1 && other.as_bytes()[0].is_ascii_alphanumeric() => return Some(key.to_ascii_uppercase()),
+        other if other.starts_with('f') && other[1..].parse::<u8>().is_ok_and(|n| (1..=24).contains(&n)) => return Some(key.to_ascii_uppercase()),
+        _ => return None,
+    };
+    Some(display.to_string())
+}
+
+fn sniff_hotkey_text(text: &str, found: &mut BTreeSet<PakHotkey>) {
+    for (field, description) in [("NextHotkey", "下一项"), ("PreviousHotkey", "上一项")] {
+        let marker = format!("\"{field}\"");
+        for (index, _) in text.match_indices(&marker) {
+            let Some(value) = text.get(index + marker.len()..).and_then(|s| s.trim_start().strip_prefix(':')).map(str::trim_start) else { continue };
+            let Some(value) = value.strip_prefix('"').and_then(|s| s.split('"').next()) else { continue };
+            if let Some(key) = recognized_key(value) {
+                found.insert(PakHotkey { description: description.into(), key });
+            }
+        }
+    }
+    if text.to_ascii_lowercase().contains("slash opens / closes this menu") {
+        found.insert(PakHotkey { description: "打开 / 关闭切换面板".into(), key: "/".into() });
+    }
+    // UE cooked name tables concatenate names. Require the controller and input function
+    // in the same bounded window, plus known name-table boundaries for each key.
+    const CONTROLLER: &str = "ExecuteUbergraph_BP_NTE_MeshToggleActor";
+    const INPUT: &str = "CallFunc_WasInputKeyJustPressed_ReturnValue";
+    for (position, _) in text.match_indices(CONTROLLER) {
+        let mut start = position.saturating_sub(8192);
+        let mut end = (position + CONTROLLER.len() + 8192).min(text.len());
+        while !text.is_char_boundary(start) { start += 1; }
+        while !text.is_char_boundary(end) { end -= 1; }
+        let Some(window) = text.get(start..end) else { continue };
+        if !window.contains(INPUT) || !window.contains("WidgetRef") { continue; }
+        for (marker, key) in [
+            ("NotifyAnimBPActiveNumPadZeroObjectProperty", "Num 0"),
+            ("WidgetRefZeroBP_NTE_MeshToggleActor", "0"),
+            ("UberGraphFrameUpUpdateButtonColorByIndex", "↑"),
+        ] {
+            if window.contains(marker) {
+                found.insert(PakHotkey { description: "可能的面板按键".into(), key: key.into() });
+            }
+        }
+    }
+}
+
+fn sniff_ucas(path: &Path, found: &mut BTreeSet<PakHotkey>) -> std::io::Result<()> {
+    use std::io::Read;
+    const CHUNK: usize = 1024 * 1024;
+    const OVERLAP: usize = 4096;
+    let mut file = fs::File::open(path)?;
+    let mut buffer = vec![0u8; CHUNK + OVERLAP];
+    let mut carry = 0;
+    loop {
+        let count = file.read(&mut buffer[carry..])?;
+        if count == 0 { break; }
+        let size = carry + count;
+        sniff_hotkey_text(&String::from_utf8_lossy(&buffer[..size]), found);
+        for offset in 0..2 {
+            let text: String = buffer[offset..size].chunks_exact(2).map(|pair| {
+                let code = u16::from_le_bytes([pair[0], pair[1]]);
+                if (32..=126).contains(&code) { char::from_u32(u32::from(code)).unwrap_or(' ') } else { ' ' }
+            }).collect();
+            sniff_hotkey_text(&text, found);
+        }
+        carry = size.min(OVERLAP);
+        buffer.copy_within(size - carry..size, 0);
+    }
+    Ok(())
+}
+
+fn collect_pak_hotkeys(dir: &Path, found: &mut BTreeSet<PakHotkey>, depth: usize) {
+    if depth > 16 { return; }
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let Ok(meta) = fs::symlink_metadata(entry.path()) else { continue };
+        if is_link(&meta) { continue; }
+        if meta.is_dir() { collect_pak_hotkeys(&entry.path(), found, depth + 1); }
+        else if meta.is_file() && entry.path().extension().is_some_and(|ext| ext.eq_ignore_ascii_case("ucas")) {
+            if let Err(error) = sniff_ucas(&entry.path(), found) { eprintln!("PAK hotkey scan failed: {error}"); }
+        }
+    }
+}
+
+/// 只读嗅探所选异环 Mod 的 UCAS 切换按键；无法识别的资源返回空列表。
+#[tauri::command]
+pub async fn pak_get_hotkeys(active: String, disabled: String, character: String, name: String, enabled: bool) -> Result<Vec<PakHotkey>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let (a, b) = roots(&active, &disabled)?;
+        let root = if enabled { &a } else { &b };
+        let dir = safe_child(root, &character, &name)?;
+        let meta = fs::symlink_metadata(&dir).map_err(|e| e.to_string())?;
+        if is_link(&meta) || !meta.is_dir() { return Err("Mod 目录无效或包含链接".into()); }
+        let mut found = BTreeSet::new();
+        collect_pak_hotkeys(&dir, &mut found, 0);
+        Ok(found.into_iter().collect())
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod pak_hotkey_tests {
+    use super::*;
+    #[test]
+    fn identifies_known_text_and_ignores_unknown_keys() {
+        let mut found = BTreeSet::new();
+        sniff_hotkey_text(r#"{"NextHotkey":"Right","PreviousHotkey":"Left"} Slash opens / closes this menu"#, &mut found);
+        assert!(found.contains(&PakHotkey { description: "下一项".into(), key: "→".into() }));
+        assert!(found.contains(&PakHotkey { description: "上一项".into(), key: "←".into() }));
+        assert!(found.contains(&PakHotkey { description: "打开 / 关闭切换面板".into(), key: "/".into() }));
+        let before = found.len();
+        sniff_hotkey_text(r#"{"NextHotkey":"not_a_key"}"#, &mut found);
+        assert_eq!(found.len(), before);
+    }
+    #[test]
+    fn detects_mesh_toggle_candidates_only_with_controller_context() {
+        let mut found = BTreeSet::new();
+        sniff_hotkey_text("NotifyAnimBPActiveNumPadZeroObjectProperty UberGraphFrameUpUpdateButtonColorByIndex WidgetRefZeroBP_NTE_MeshToggleActor", &mut found);
+        assert!(found.is_empty());
+        let text = "CallFunc_WasInputKeyJustPressed_ReturnValue ExecuteUbergraph_BP_NTE_MeshToggleActor NotifyAnimBPActiveNumPadZeroObjectProperty UberGraphFrameUpUpdateButtonColorByIndex WidgetRefZeroBP_NTE_MeshToggleActor";
+        sniff_hotkey_text(text, &mut found);
+        for key in ["0", "Num 0", "↑"] {
+            assert!(found.contains(&PakHotkey { description: "可能的面板按键".into(), key: key.into() }));
+        }
+    }
+    #[test]
+    fn scans_real_mesh_toggle_sample_when_provided() {
+        if let Some(path) = std::env::var_os("PAK_HOTKEY_SAMPLE_MESH") {
+            let mut found = BTreeSet::new();
+            collect_pak_hotkeys(Path::new(&path), &mut found, 0);
+            for key in ["0", "Num 0", "↑"] {
+                assert!(found.contains(&PakHotkey { description: "可能的面板按键".into(), key: key.into() }), "{found:?}");
+            }
+        }
+    }
+    #[test]
+    fn scans_real_samples_when_provided() {
+        for (variable, expected) in [("PAK_HOTKEY_SAMPLE_MENU", "/"), ("PAK_HOTKEY_SAMPLE_CYCLE", "→")] {
+            if let Some(path) = std::env::var_os(variable) {
+                let mut found = BTreeSet::new();
+                collect_pak_hotkeys(Path::new(&path), &mut found, 0);
+                assert!(found.iter().any(|entry| entry.key == expected), "{variable}: {found:?}");
+                if variable == "PAK_HOTKEY_SAMPLE_CYCLE" { assert!(found.iter().any(|entry| entry.key == "←")); }
+            }
+        }
+    }
+    #[test]
+    fn reads_utf16_across_chunk_boundaries() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("test.ucas");
+        let mut data = vec![0u8; 1024 * 1024 - 20];
+        for unit in r#"{"NextHotkey":"Right","PreviousHotkey":"Left"}"#.encode_utf16() { data.extend(unit.to_le_bytes()); }
+        fs::write(&path, data)?;
+        let mut found = BTreeSet::new();
+        sniff_ucas(&path, &mut found)?;
+        assert_eq!(found.len(), 2);
+        Ok(())
+    }
+}
+
 /// 验证异环根目录并推算 PAK 生效目录；不创建任何文件夹。
 #[tauri::command]
 pub fn pak_active_path(game_root: String) -> Result<String, String> {
@@ -149,6 +320,39 @@ pub(crate) fn save_market_cover(active: &str, disabled: &str, character: &str, n
     file.write_all(bytes).map_err(|e| format!("写入封面失败: {e}"))
 }
 
+/// 列出生效目录和停用目录中实际存在的角色文件夹（包括空文件夹）。
+#[tauri::command]
+pub fn pak_list_characters(active: String, disabled: String) -> Result<Vec<String>, String> {
+    let _guard = PAK_LOCK.lock().map_err(|e| e.to_string())?;
+    let (a, b) = roots(&active, &disabled)?;
+    let mut names = BTreeSet::new();
+    for root in [&a, &b] {
+        for entry in fs::read_dir(root).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let meta = fs::symlink_metadata(entry.path()).map_err(|e| e.to_string())?;
+            if is_link(&meta) { return Err(format!("角色目录包含链接或重解析点: {}", entry.path().display())); }
+            if meta.is_dir() { names.insert(entry.file_name().to_string_lossy().into_owned()); }
+        }
+    }
+    Ok(names.into_iter().collect())
+}
+
+/// 在生效目录创建空角色文件夹，不覆盖现有目录。
+#[tauri::command]
+pub fn pak_add_character(active: String, disabled: String, name: String) -> Result<(), String> {
+    let name = segment(name.trim())?;
+    let _guard = PAK_LOCK.lock().map_err(|e| e.to_string())?;
+    let (a, b) = roots(&active, &disabled)?;
+    for root in [&a, &b] {
+        match fs::symlink_metadata(root.join(name)) {
+            Ok(_) => return Err("角色目录已存在".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    fs::create_dir(a.join(name)).map_err(|e| format!("创建角色目录失败: {e}"))
+}
+
 #[tauri::command]
 pub fn pak_scan(active: String, disabled: String) -> Result<Vec<PakEntry>, String> {
     let _guard = PAK_LOCK.lock().map_err(|e| e.to_string())?;
@@ -285,6 +489,27 @@ mod tests {
         assert_eq!(fs::read(a.join("role/_cover.png"))?, b"test image");
         assert!(!b.join("role").exists());
         assert_eq!(pak_character_covers(active, disabled)?, vec!["role"]);
+        Ok(())
+    }
+
+    #[test]
+    fn character_folders_include_empty_and_disabled_without_duplicates() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let active = tmp.path().join("active");
+        let disabled = tmp.path().join("disabled");
+        fs::create_dir_all(active.join("共同"))?;
+        fs::create_dir_all(disabled.join("共同"))?;
+        fs::create_dir_all(disabled.join("停用角色"))?;
+        fs::write(active.join("not-a-folder"), "x")?;
+        let a = active.to_string_lossy().into_owned();
+        let b = disabled.to_string_lossy().into_owned();
+        let names = pak_list_characters(a.clone(), b.clone())?;
+        assert_eq!(names.len(), 2);
+        assert!(names.contains(&"共同".to_string()));
+        assert!(names.contains(&"停用角色".to_string()));
+        pak_add_character(a.clone(), b.clone(), "新角色".into())?;
+        assert!(active.join("新角色").is_dir());
+        assert!(pak_add_character(a, b, "停用角色".into()).is_err());
         Ok(())
     }
 
@@ -804,6 +1029,7 @@ pub fn pak_rename_character(active: String, disabled: String, old_name: String, 
             Err(e) => return Err(e.to_string()),
         }
     }
+    if paths.is_empty() { return Err("角色文件夹不存在，请刷新角色列表".into()); }
     let mut cfg = crate::config::load_config();
     let game = cfg.games.iter_mut().find(|g| g.id == "neverness").ok_or("未配置异环")?;
     rename_keys(&mut game.mod_sections, &old_name, new_name)?;
