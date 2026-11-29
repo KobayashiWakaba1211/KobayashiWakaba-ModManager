@@ -34,7 +34,7 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
-    "resources": ["../THIRD-PARTY-NOTICES.md"],
+    "resources": ["../THIRD-PARTY-NOTICES.md", "resources/neverness-defaults/**/*", "resources/neverness-defaults/manifest.json"],
     "windows": {
       "webviewInstallMode": {
         "type": "embedBootstrapper"

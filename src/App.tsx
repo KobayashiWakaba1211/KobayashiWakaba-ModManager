@@ -6457,19 +6457,24 @@ function NevernessCharactersView({ skinsCatalog, cardSize, active, disabled, pat
     return () => { alive = false; };
   }, [selected]);
   const [characterFolders, setCharacterFolders] = useState<string[]>([]);
-  const [characterCovers, setCharacterCovers] = useState<Set<string>>(new Set());
+  const [characterCovers, setCharacterCovers] = useState<Record<string, string>>({});
   const revision = useRef(0);
 
   async function refresh(a = active, d = disabled) {
     const version = ++revision.current;
     if (!a || !d) { setEntries([]); setCharacterFolders([]); return; }
     try {
+      const initKey = `emm.pak.defaults.v1.${a.toLocaleLowerCase()}|${d.toLocaleLowerCase()}`;
+      if (localStorage.getItem(initKey) !== "done") {
+        await invoke("pak_initialize_characters", { active: a, disabled: d });
+        localStorage.setItem(initKey, "done");
+      }
       const [result, folders, covers] = await Promise.all([
         invoke<PakEntry[]>("pak_scan", { active: a, disabled: d }),
         invoke<string[]>("pak_list_characters", { active: a, disabled: d }),
-        invoke<string[]>("pak_character_covers", { active: a, disabled: d }),
+        invoke<Record<string, string>>("pak_character_covers", { active: a, disabled: d }),
       ]);
-      if (version === revision.current) { setEntries(result); setCharacterFolders(folders); setCharacterCovers(new Set(covers)); setError(""); }
+      if (version === revision.current) { setEntries(result); setCharacterFolders(folders); setCharacterCovers(covers); setError(""); }
     } catch (e) {
       if (version === revision.current) { setEntries([]); setCharacterFolders([]); setError(String(e)); }
     }
@@ -6544,7 +6549,7 @@ function NevernessCharactersView({ skinsCatalog, cardSize, active, disabled, pat
   const names = [...characterFolders].sort((a, b) => a.localeCompare(b, "zh-CN"));
   const pakGroups: CharacterGroup[] = names.map((name) => {
     const mods = entries.filter((entry) => entry.character === name).map((entry): ModEntry => ({ name: entry.name, character: name, folder_name: entry.name, enabled: entry.enabled, rel_path: `${name}/${entry.name}`, has_cover: false, cover: "", modified: 0, hashes: [] }));
-    return { name, mods, cover: characterCovers.has(name) ? "_cover.png" : "", enabled_count: mods.filter((mod) => mod.enabled).length, total_count: mods.length, pinyin: "", pinyin_initials: "" };
+    return { name, mods, cover: characterCovers[name] || "", enabled_count: mods.filter((mod) => mod.enabled).length, total_count: mods.length, pinyin: "", pinyin_initials: "" };
   });
   const officialPakSkins = findCharacterSkins(skinsCatalog, "neverness", selected);
   const selectedEntries = entries.filter((e) => e.character === selected);

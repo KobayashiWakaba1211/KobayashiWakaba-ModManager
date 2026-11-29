@@ -488,7 +488,30 @@ mod tests {
         pak_set_character_cover(active.clone(), disabled.clone(), "role".into(), image.to_string_lossy().into_owned())?;
         assert_eq!(fs::read(a.join("role/_cover.png"))?, b"test image");
         assert!(!b.join("role").exists());
-        assert_eq!(pak_character_covers(active, disabled)?, vec!["role"]);
+        assert_eq!(pak_character_covers(active, disabled)?.get("role").map(String::as_str), Some("_cover.png"));
+        Ok(())
+    }
+
+    #[test]
+    fn defaults_preserve_existing_covers_and_disabled_characters() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let active = tmp.path().join("active"); let disabled = tmp.path().join("disabled"); let source = tmp.path().join("source");
+        for path in [&active, &disabled, &source] { fs::create_dir(path)?; }
+        fs::create_dir(source.join("new"))?; fs::write(source.join("new/_cover.webp"), b"default")?;
+        fs::create_dir(source.join("existing"))?; fs::write(source.join("existing/_cover.webp"), b"default")?;
+        fs::create_dir(source.join("disabled"))?; fs::write(source.join("disabled/_cover.webp"), b"default")?;
+        fs::write(source.join("manifest.json"), r#"[{"name":"new","cover":"_cover.webp"},{"name":"existing","cover":"_cover.webp"},{"name":"disabled","cover":"_cover.webp"}]"#)?;
+        fs::create_dir(active.join("existing"))?; fs::write(active.join("existing/_cover.jpg"), b"user")?;
+        fs::create_dir(disabled.join("disabled"))?;
+        initialize_default_characters(&active, &disabled, &source)?;
+        assert_eq!(fs::read(active.join("new/_cover.webp"))?, b"default");
+        assert_eq!(fs::read(active.join("existing/_cover.jpg"))?, b"user");
+        assert!(!active.join("existing/_cover.webp").exists());
+        assert!(!active.join("disabled").exists());
+        for (name, expected) in [("png", "_cover.png"), ("webp", "_cover.webp"), ("jpg", "_cover.jpg")] {
+            let folder = tmp.path().join(name); fs::create_dir(&folder)?; fs::write(folder.join(expected), b"image")?;
+            assert_eq!(character_cover_name(&folder).as_deref(), Some(expected));
+        }
         Ok(())
     }
 
@@ -963,17 +986,69 @@ pub fn pak_character_renames() -> std::collections::HashMap<String, String> {
     crate::config::load_config().pak_character_renames
 }
 
-/// 列出生效目录中已有角色封面的角色。
+fn character_cover_name(dir: &Path) -> Option<String> {
+    ["_cover.png", "_cover.webp", "_cover.jpg"].iter().find_map(|name| {
+        let metadata = fs::symlink_metadata(dir.join(name)).ok()?;
+        if metadata.is_file() && !is_link(&metadata) { Some((*name).into()) } else { None }
+    })
+}
+
+#[derive(serde::Deserialize)]
+struct DefaultPakCharacter { name: String, cover: Option<String> }
+
+fn initialize_default_characters(active: &Path, disabled: &Path, source: &Path) -> Result<(), String> {
+    use std::io::Write;
+    let manifest = fs::read(source.join("manifest.json")).map_err(|e| format!("读取默认角色清单失败: {e}"))?;
+    let characters: Vec<DefaultPakCharacter> = serde_json::from_slice(&manifest).map_err(|e| format!("默认角色清单无效: {e}"))?;
+    for item in characters {
+        let name = segment(&item.name)?;
+        let target = active.join(name);
+        let other = disabled.join(name);
+        // Preserve disabled-only characters rather than creating a duplicate folder.
+        if !target.exists() && other.exists() { continue; }
+        match fs::symlink_metadata(&target) {
+            Ok(meta) if meta.is_dir() && !is_link(&meta) => (),
+            Ok(_) => return Err(format!("角色路径不是普通目录: {}", target.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::create_dir(&target).map_err(|e| e.to_string())?,
+            Err(e) => return Err(e.to_string()),
+        }
+        if character_cover_name(&target).is_some() { continue; }
+        if let Some(cover) = item.cover {
+            if !["_cover.png", "_cover.webp", "_cover.jpg"].contains(&cover.as_str()) { return Err("默认角色封面名称无效".into()); }
+            let bytes = fs::read(source.join(name).join(&cover)).map_err(|e| format!("读取默认角色封面失败: {e}"))?;
+            match fs::OpenOptions::new().write(true).create_new(true).open(target.join(cover)) {
+                Ok(mut file) => file.write_all(&bytes).map_err(|e| format!("写入默认封面失败: {e}"))?,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+                Err(e) => return Err(format!("创建默认封面失败: {e}")),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 仅首次初始化一组路径；不覆盖用户已有目录或任何封面。
 #[tauri::command]
-pub fn pak_character_covers(active: String, disabled: String) -> Result<Vec<String>, String> {
+pub fn pak_initialize_characters(app: tauri::AppHandle, active: String, disabled: String) -> Result<(), String> {
+    use tauri::Manager;
+    let _guard = PAK_LOCK.lock().map_err(|e| e.to_string())?;
+    let (a, b) = roots(&active, &disabled)?;
+    let resources = app.path().resource_dir().map_err(|e| e.to_string())?;
+    initialize_default_characters(&a, &b, &resources.join("resources").join("neverness-defaults"))
+}
+
+/// 列出生效目录中已有角色封面及其真实文件名。
+#[tauri::command]
+pub fn pak_character_covers(active: String, disabled: String) -> Result<BTreeMap<String, String>, String> {
     let _guard = PAK_LOCK.lock().map_err(|e| e.to_string())?;
     let (root, _) = roots(&active, &disabled)?;
-    let mut names = Vec::new();
+    let mut names = BTreeMap::new();
     for entry in fs::read_dir(root).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         let meta = fs::symlink_metadata(entry.path()).map_err(|e| e.to_string())?;
-        if meta.is_dir() && !is_link(&meta) && entry.path().join("_cover.png").is_file() {
-            names.push(entry.file_name().to_string_lossy().into_owned());
+        if meta.is_dir() && !is_link(&meta) {
+            if let Some(cover) = character_cover_name(&entry.path()) {
+                names.insert(entry.file_name().to_string_lossy().into_owned(), cover);
+            }
         }
     }
     Ok(names)

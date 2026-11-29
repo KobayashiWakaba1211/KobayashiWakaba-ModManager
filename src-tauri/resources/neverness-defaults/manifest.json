@@ -1,0 +1,146 @@
+[
+  {
+    "name": "阿德勒",
+    "cover": "_cover.webp"
+  },
+  {
+    "name": "阿尔法德",
+    "cover": "_cover.webp"
+  },
+  {
+    "name": "埃德加",
+    "cover": "_cover.webp"
+  },
+  {
+    "name": "安魂曲",
+    "cover": "_cover.webp"
+  },
+  {
+    "name": "白藏",
+    "cover": "_cover.webp"
+  },
+  {
+    "name": "薄荷",
+    "cover": "_cover.webp"
+  },
+  {
+    "name": "残虹",
+    "cover": "_cover.png"
+  },
+  {
+    "name": "达芙迪尔",
+    "cover": "_cover.webp"
+  },
+  {
+    "name": "大世界",
+    "cover": "_cover.jpg"
+  },
+  {
+    "name": "法蒂亚",
+    "cover": "_cover.webp"
+  },
+  {
+    "name": "功能",
+    "cover": "_cover.png"
+  },
+  {
+    "name": "哈尼娅",
+    "cover": "_cover.webp"
+  },
+  {
+    "name": "哈索尔",
+    "cover": "_cover.webp"
+  },
+  {
+    "name": "海月",
+    "cover": "_cover.webp"
+  },
+  {
+    "name": "黑鸟",
+    "cover": "_cover.webp"
+  },
+  {
+    "name": "九原",
+    "cover": "_cover.webp"
+  },
+  {
+    "name": "卡厄斯",
+    "cover": "_cover.webp"
+  },
+  {
+    "name": "凛子",
+    "cover": "_cover.webp"
+  },
+  {
+    "name": "灵可",
+    "cover": "_cover.png"
+  },
+  {
+    "name": "明音",
+    "cover": "_cover.png"
+  },
+  {
+    "name": "娜娜莉",
+    "cover": "_cover.webp"
+  },
+  {
+    "name": "男主",
+    "cover": "_cover.webp"
+  },
+  {
+    "name": "尼察",
+    "cover": "_cover.webp"
+  },
+  {
+    "name": "女主",
+    "cover": "_cover.webp"
+  },
+  {
+    "name": "其他",
+    "cover": null
+  },
+  {
+    "name": "武器",
+    "cover": "_cover.jpg"
+  },
+  {
+    "name": "小吱",
+    "cover": "_cover.webp"
+  },
+  {
+    "name": "浔",
+    "cover": "_cover.webp"
+  },
+  {
+    "name": "曳尔沐",
+    "cover": "_cover.png"
+  },
+  {
+    "name": "伊洛伊",
+    "cover": "_cover.webp"
+  },
+  {
+    "name": "翳",
+    "cover": "_cover.webp"
+  },
+  {
+    "name": "载具",
+    "cover": "_cover.png"
+  },
+  {
+    "name": "早雾",
+    "cover": "_cover.webp"
+  },
+  {
+    "name": "真红",
+    "cover": "_cover.webp"
+  },
+  {
+    "name": "NPC",
+    "cover": "_cover.jpg"
+  },
+  {
+    "name": "UI",
+    "cover": "_cover.jpg"
+  }
+]
