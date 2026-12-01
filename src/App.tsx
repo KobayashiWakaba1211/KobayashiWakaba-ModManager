@@ -588,6 +588,7 @@ function App() {
   const refreshRevision = useRef(0);
   const activeGameRef = useRef("");
   const singleModeSaving = useRef(false);
+  const modTogglePending = useRef(false);
 
   async function refreshGames() {
     const version = ++gamesRevision.current;
@@ -889,16 +890,69 @@ function App() {
   }
 
   async function handleToggle(m: ModEntry) {
+    if (modTogglePending.current) return;
+    modTogglePending.current = true;
+    const gameAtStart = activeGameRef.current;
+    const nextEnabled = !m.enabled;
     setError("");
     try {
       await invoke("toggle_mod", {
         character: m.character,
         modName: m.name,
-        enabled: !m.enabled,
+        enabled: nextEnabled,
       });
-      await refresh();
+      if (activeGameRef.current !== gameAtStart) return;
+      // 丢弃切换前开始的扫描，避免旧结果覆盖刚刚确认的磁盘状态。
+      refreshRevision.current++;
+      setGroups((current) => current.map((group) => {
+        if (group.name !== m.character) return group;
+        const mods = group.mods.map((entry) => entry.folder_name === m.folder_name
+          ? { ...entry, enabled: nextEnabled, folder_name: nextEnabled ? entry.name : `DISABLED_${entry.name}` }
+          : entry);
+        return { ...group, mods, enabled_count: mods.filter((entry) => entry.enabled).length };
+      }));
+      void invoke("notify_overlay_state_changed").catch((e) => console.warn("通知悬浮窗失败", e));
     } catch (e) {
       setError(String(e));
+      if (activeGameRef.current === gameAtStart) void refresh();
+    } finally {
+      modTogglePending.current = false;
+    }
+  }
+
+  async function handleExclusiveToggle(m: ModEntry) {
+    if (modTogglePending.current) return;
+    modTogglePending.current = true;
+    const gameAtStart = activeGameRef.current;
+    setError("");
+    try {
+      const disabled = await invoke<string[]>("enable_mod_exclusive", {
+        character: m.character,
+        modName: m.name,
+      });
+      if (activeGameRef.current !== gameAtStart) return;
+      refreshRevision.current++;
+      const disabledNames = new Set(disabled);
+      setGroups((current) => current.map((group) => {
+        if (group.name !== m.character) return group;
+        const mods = group.mods.map((entry) => {
+          if (entry.name === m.name && entry.folder_name === m.folder_name) {
+            return { ...entry, enabled: true, folder_name: entry.name };
+          }
+          if (entry.enabled && disabledNames.has(entry.name)) {
+            return { ...entry, enabled: false, folder_name: `DISABLED_${entry.name}` };
+          }
+          return entry;
+        });
+        return { ...group, mods, enabled_count: mods.filter((entry) => entry.enabled).length };
+      }));
+      void invoke("notify_overlay_state_changed").catch((e) => console.warn("通知悬浮窗失败", e));
+    } catch (e) {
+      setError(`切换失败：${String(e)}`);
+      // 排他操作可能已部分完成，必须重新读取磁盘状态。
+      if (activeGameRef.current === gameAtStart) await refresh();
+    } finally {
+      modTogglePending.current = false;
     }
   }
 
@@ -1234,6 +1288,7 @@ function App() {
                 skinsCatalog={skinsCatalog}
                 modsPath={modsPath}
                 onToggle={handleToggle}
+                onExclusiveToggle={handleExclusiveToggle}
                 singleMode={singleMode}
                 onSingleModeChange={async (next) => {
                   if (singleModeSaving.current) return;
@@ -1241,7 +1296,10 @@ function App() {
                   refreshRevision.current++;
                   try {
                     await invoke("set_single_mode", { enabled: next });
-                    await refresh();
+                    refreshRevision.current++;
+                    setSingleMode(next);
+                    localStorage.setItem("qaqm.singleMode", next ? "1" : "0");
+                    void invoke("notify_overlay_state_changed").catch((e) => console.warn("通知悬浮窗失败", e));
                   } catch (e) {
                     setError(String(e));
                   } finally {
@@ -2880,6 +2938,7 @@ function CharacterDetailView({
   skinsCatalog,
   modsPath,
   onToggle,
+  onExclusiveToggle,
   singleMode,
   onSingleModeChange,
   onImport,
@@ -2897,12 +2956,13 @@ function CharacterDetailView({
   skinsCatalog: Record<string, { characters: any[] }>;
   modsPath: string;
   onToggle: (m: ModEntry) => Promise<void> | void;
+  onExclusiveToggle: (m: ModEntry) => Promise<void>;
   singleMode: boolean;
   onSingleModeChange: (next: boolean) => void;
   onImport: () => void;
   onBack: () => void;
   busy: boolean;
-  onRefresh: () => void;
+  onRefresh: () => Promise<void> | void;
   galleryCardSize: number;
   setMsg: (s: string) => void;
   setError: (s: string) => void;
@@ -2918,6 +2978,7 @@ function CharacterDetailView({
   const [moving, setMoving] = useState<ModEntry | null>(null);
   const [moveTarget, setMoveTarget] = useState("");
   const [moveBusy, setMoveBusy] = useState(false);
+  const rowTogglePending = useRef(false);
 
   async function handleMoveMod() {
     if (!moving || !moveTarget) return;
@@ -3229,20 +3290,17 @@ function CharacterDetailView({
 
   // 切换启用状态（单选模式下自动互斥）
   async function handleRowToggle(m: ModEntry) {
-    if (singleMode && !m.enabled) {
-      // 单选模式：后端一次性完成「禁用其他 + 启用目标」
-      try {
-        await invoke("enable_mod_exclusive", {
-          character: group.name,
-          modName: m.name,
-        });
-        onRefresh();
-      } catch (e) {
-        setSaveMsg(`切换失败：${String(e)}`);
+    if (rowTogglePending.current) return;
+    rowTogglePending.current = true;
+    try {
+      if (singleMode && !m.enabled) {
+        await onExclusiveToggle(m);
+        return;
       }
-      return;
+      await onToggle(m);
+    } finally {
+      rowTogglePending.current = false;
     }
-    await onToggle(m);
   }
 
   async function handleOpenFolder(m: ModEntry) {

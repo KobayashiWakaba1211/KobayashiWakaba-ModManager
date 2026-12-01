@@ -164,6 +164,15 @@ fn collect_ini_hashes(mod_dir: &Path) -> Vec<String> {
 
 /// 扫描整个 Mods 目录，返回按角色分组的 mod 列表
 pub fn scan_mods(mods_path: &str) -> Result<Vec<CharacterGroup>, String> {
+    scan_mods_filtered(mods_path, None)
+}
+
+/// 扫描指定角色的目录状态，不读取封面或 INI 内容。
+pub fn scan_character_mod_states(mods_path: &str, character: &str) -> Result<Vec<CharacterGroup>, String> {
+    scan_mods_filtered(mods_path, Some(character))
+}
+
+fn scan_mods_filtered(mods_path: &str, character: Option<&str>) -> Result<Vec<CharacterGroup>, String> {
     let root = Path::new(mods_path);
     if !root.is_dir() {
         return Err(format!("Mods 目录不存在: {mods_path}"));
@@ -185,7 +194,7 @@ pub fn scan_mods(mods_path: &str) -> Result<Vec<CharacterGroup>, String> {
             Some(n) => n.to_string_lossy().to_string(),
             None => continue,
         };
-        if is_special_dir(&char_name) {
+        if is_special_dir(&char_name) || character.is_some_and(|name| name != char_name) {
             continue;
         }
 
@@ -206,7 +215,7 @@ pub fn scan_mods(mods_path: &str) -> Result<Vec<CharacterGroup>, String> {
                 let name = clean_name(&folder_name);
                 let enabled = !folder_name.starts_with("DISABLED_");
                 let rel_path = format!("{}/{}", char_name, name);
-                let cover = find_cover(&mod_dir);
+                let cover = if character.is_none() { find_cover(&mod_dir) } else { String::new() };
                 let modified = fs::metadata(&mod_dir)
                     .and_then(|m| m.modified())
                     .ok()
@@ -214,7 +223,7 @@ pub fn scan_mods(mods_path: &str) -> Result<Vec<CharacterGroup>, String> {
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
 
-                let hashes = collect_ini_hashes(&mod_dir);
+                let hashes = if character.is_none() { collect_ini_hashes(&mod_dir) } else { Vec::new() };
                 mods.push(ModEntry {
                     name,
                     character: char_name.clone(),
@@ -246,6 +255,41 @@ pub fn scan_mods(mods_path: &str) -> Result<Vec<CharacterGroup>, String> {
     }
 
     Ok(groups)
+}
+
+#[cfg(test)]
+mod state_scan_tests {
+    use super::*;
+
+    #[test]
+    fn filtered_states_match_full_scan() -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!(
+            "emm-state-scan-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()
+        ));
+        fs::create_dir_all(root.join("Character").join("Active"))?;
+        fs::create_dir_all(root.join("Character").join("DISABLED_Off"))?;
+        fs::create_dir_all(root.join("Other").join("Another"))?;
+        fs::write(root.join("Character").join("Active").join("mod.ini"), "[TextureOverrideTest]\nhash = abc\n")?;
+        let path = root.to_string_lossy();
+        let full = scan_mods(&path)?;
+        let filtered = scan_character_mod_states(&path, "Character")?;
+        let expected = full.iter().find(|group| group.name == "Character").ok_or("missing character")?;
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].mods.iter().map(|m| (&m.name, &m.rel_path, m.enabled)).collect::<Vec<_>>(),
+                   expected.mods.iter().map(|m| (&m.name, &m.rel_path, m.enabled)).collect::<Vec<_>>());
+        assert!(filtered[0].mods.iter().all(|m| m.hashes.is_empty()));
+        assert!(scan_character_mod_states(&path, "Missing")?.is_empty());
+        fs::remove_file(root.join("Character").join("Active").join("mod.ini"))?;
+        fs::remove_dir(root.join("Character").join("Active"))?;
+        fs::remove_dir(root.join("Character").join("DISABLED_Off"))?;
+        fs::remove_dir(root.join("Character"))?;
+        fs::remove_dir(root.join("Other").join("Another"))?;
+        fs::remove_dir(root.join("Other"))?;
+        fs::remove_dir(root)?;
+        Ok(())
+    }
 }
 
 /// 查找目录下的封面图文件名（_cover.png 优先——用户自定义封面，其次 _cover.*、preview.*）

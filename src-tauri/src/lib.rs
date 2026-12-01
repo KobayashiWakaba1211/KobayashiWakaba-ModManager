@@ -241,13 +241,17 @@ fn set_mods_path(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn scan() -> Result<Vec<CharacterGroup>, String> {
-    let cfg = load_config();
-    let path = active_game(&cfg).map(|g| g.mods_path.clone()).unwrap_or_default();
-    if path.is_empty() {
-        return Err("尚未配置 Mods 目录".into());
-    }
-    scan_mods(&path)
+async fn scan() -> Result<Vec<CharacterGroup>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let cfg = load_config();
+        let path = active_game(&cfg).map(|g| g.mods_path.clone()).unwrap_or_default();
+        if path.is_empty() {
+            return Err("尚未配置 Mods 目录".into());
+        }
+        scan_mods(&path)
+    })
+    .await
+    .map_err(|e| format!("扫描任务失败: {e}"))?
 }
 
 #[tauri::command]
@@ -1446,7 +1450,7 @@ fn rename_section(id: String, name: String) -> Result<(), String> {
 /// 互斥启用：启用目标 mod，并自动禁用**同一分区内**其他已启用的 mod（单选模式）
 /// 不同分区的 mod 可以同时启用。
 #[tauri::command]
-fn enable_mod_exclusive(character: String, mod_name: String) -> Result<(), String> {
+fn enable_mod_exclusive(character: String, mod_name: String) -> Result<Vec<String>, String> {
     let cfg = load_config();
     let path = active_game(&cfg).map(|g| g.mods_path.clone()).unwrap_or_default();
     if path.is_empty() {
@@ -1458,12 +1462,14 @@ fn enable_mod_exclusive(character: String, mod_name: String) -> Result<(), Strin
         .and_then(|g| g.mod_sections.get(&target_key).cloned())
         .unwrap_or_default();
 
-    let groups = scan_mods(&path)?;
+    let groups = scan::scan_character_mod_states(&path, &character)?;
     let group = groups
         .iter()
         .find(|g| g.name == character)
         .ok_or_else(|| format!("角色不存在: {character}"))?;
 
+    // 返回实际禁用的名称，供主窗口按真实操作结果更新状态。
+    let mut disabled_mods = Vec::new();
     // 只禁用「同一分区」内其他已启用的 mod
     for m in &group.mods {
         if m.name == mod_name || !m.enabled {
@@ -1474,11 +1480,12 @@ fn enable_mod_exclusive(character: String, mod_name: String) -> Result<(), Strin
             .unwrap_or_default();
         if sec == target_section {
             toggle::set_mod_enabled(&path, &character, &m.name, false)?;
+            disabled_mods.push(m.name.clone());
         }
     }
     // 再启用目标
     toggle::set_mod_enabled(&path, &character, &mod_name, true)?;
-    Ok(())
+    Ok(disabled_mods)
 }
 
 /// 同名 Mod 的另一种状态名（DISABLED_ 前缀 ↔ 无前缀），用于目标位置冲突检测
