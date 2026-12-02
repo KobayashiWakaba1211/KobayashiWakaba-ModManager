@@ -178,20 +178,30 @@ mod pak_hotkey_tests {
     }
 }
 
+/// 根据所选 Launcher 向上查找游戏目录，并验证游戏 Paks 结构。
+#[tauri::command]
+pub fn pak_root_from_launcher(launcher: String) -> Result<String, String> {
+    let selected = Path::new(&launcher);
+    let filename = selected.file_name().and_then(|n| n.to_str()).ok_or("无法识别启动器文件名")?;
+    let lower = filename.to_ascii_lowercase();
+    if !lower.contains("launcher") || !lower.ends_with(".exe") {
+        return Err("请选择名称包含 Launcher 的 exe 文件".into());
+    }
+    if !selected.is_file() { return Err("启动器文件不存在或无法访问".into()); }
+    let parent = selected.parent().ok_or("无法识别启动器所在文件夹")?;
+    let root = parent.ancestors().find(|dir| {
+        dir.file_name().and_then(|n| n.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("Neverness To Everness"))
+    }).ok_or("未在启动器的上级目录中找到 Neverness To Everness 文件夹，请确认选择的是异环游戏启动器")?;
+    pak_active_path(root.to_string_lossy().into_owned())?;
+    Ok(root.to_string_lossy().into_owned())
+}
+
 /// 验证异环根目录并推算 PAK 生效目录；不创建任何文件夹。
 #[tauri::command]
 pub fn pak_active_path(game_root: String) -> Result<String, String> {
     let root = fs::canonicalize(&game_root).map_err(|e| format!("无法访问游戏根目录: {e}"))?;
     if !root.is_dir() { return Err("请选择游戏根文件夹".into()); }
-    let mut has_launcher = false;
-    for entry in fs::read_dir(&root).map_err(|e| format!("无法读取游戏根目录: {e}"))? {
-        let entry = entry.map_err(|e| format!("读取游戏根目录失败: {e}"))?;
-        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-        if name.contains("launcher") && name.ends_with(".exe") && entry.file_type().map_err(|e| e.to_string())?.is_file() {
-            has_launcher = true;
-        }
-    }
-    if !has_launcher { return Err("游戏根目录中未找到名称包含 Launcher 的 exe 文件".into()); }
     let paks = root.join("Client").join("WindowsNoEditor").join("HT").join("Content").join("Paks");
     if !paks.is_dir() { return Err(format!("游戏根目录中未找到 Paks 目录: {}", paks.display())); }
     Ok(paks.join("MOD").to_string_lossy().into_owned())
@@ -784,7 +794,7 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let paks = tmp.path().join("Client/WindowsNoEditor/HT/Content/Paks");
         fs::create_dir_all(&paks)?;
-        assert!(pak_active_path(tmp.path().to_string_lossy().into_owned()).is_err());
+        assert!(pak_active_path(tmp.path().to_string_lossy().into_owned()).is_ok());
         let exe = tmp.path().join("NTEGlobalLauncher.exe"); fs::write(&exe, "test")?;
         let derived = pak_active_path(tmp.path().to_string_lossy().into_owned())?;
         assert_eq!(PathBuf::from(derived), fs::canonicalize(&paks)?.join("MOD"));
@@ -795,6 +805,29 @@ mod tests {
         assert!(pak_active_path(tmp.path().join("NTELAUNCHER.EXE").to_string_lossy().into_owned()).is_err());
         fs::remove_dir_all(&paks)?;
         assert!(pak_active_path(tmp.path().to_string_lossy().into_owned()).is_err());
+        Ok(())
+    }
+    #[test]
+    fn launcher_finds_named_root_from_multiple_levels() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("Neverness To Everness");
+        fs::create_dir_all(root.join("Client/WindowsNoEditor/HT/Content/Paks"))?;
+        let launcher = root.join("NTEGlobalLauncher.exe");
+        fs::write(&launcher, "test")?;
+        assert_eq!(PathBuf::from(pak_root_from_launcher(launcher.to_string_lossy().into_owned())?), root);
+        let nested = root.join("launcher/bin");
+        fs::create_dir_all(&nested)?;
+        let cn_launcher = nested.join("NTELAUNCHER.EXE");
+        fs::write(&cn_launcher, "test")?;
+        assert_eq!(PathBuf::from(pak_root_from_launcher(cn_launcher.to_string_lossy().into_owned())?), root);
+        let bad = nested.join("game.exe"); fs::write(&bad, "test")?;
+        assert!(pak_root_from_launcher(bad.to_string_lossy().into_owned()).is_err());
+        assert!(pak_root_from_launcher(nested.join("MissingLauncher.exe").to_string_lossy().into_owned()).is_err());
+        let outside = tmp.path().join("Launcher.exe"); fs::write(&outside, "test")?;
+        assert!(pak_root_from_launcher(outside.to_string_lossy().into_owned()).is_err());
+        let no_paks = tmp.path().join("other/Neverness To Everness"); fs::create_dir_all(&no_paks)?;
+        let invalid = no_paks.join("Launcher.exe"); fs::write(&invalid, "test")?;
+        assert!(pak_root_from_launcher(invalid.to_string_lossy().into_owned()).is_err());
         Ok(())
     }
     #[test]

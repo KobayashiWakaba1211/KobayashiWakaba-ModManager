@@ -1767,6 +1767,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             pak::pak_active_path,
+            pak::pak_root_from_launcher,
             pak::pak_scan,
             pak::pak_list_characters,
             pak::pak_initialize_characters,

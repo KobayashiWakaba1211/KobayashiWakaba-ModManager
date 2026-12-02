@@ -6085,6 +6085,18 @@ function SettingsView({
   const [cacheInput, setCacheInput] = useState(String(persistCacheSize));
   const [auroraPath, setAuroraPath] = useState(() => localStorage.getItem("emm.neverness.aurora_launcher") || "");
   const [auroraError, setAuroraError] = useState("");
+  const [pakRootSelectionError, setPakRootSelectionError] = useState("");
+  async function choosePakLauncher() {
+    try {
+      const picked = await open({ multiple: false, filters: [{ name: "游戏启动程序", extensions: ["exe"] }] });
+      if (typeof picked !== "string") return;
+      const root = await invoke<string>("pak_root_from_launcher", { launcher: picked });
+      onPakRootChange(root);
+      setPakRootSelectionError("");
+    } catch (error) {
+      setPakRootSelectionError(`无法识别游戏根目录：${String(error)}`);
+    }
+  }
   async function chooseAuroraLauncher() {
     try {
       const picked = await open({ multiple: false, filters: [{ name: "程序", extensions: ["exe"] }] });
@@ -6182,15 +6194,16 @@ function SettingsView({
             </button>
           </div>}
           {activeGameId === "neverness" && <>
-            <div className="persist-row download-dir-row"><span className="download-dir-label">游戏根目录：<strong className="download-dir-path" title={pakRoot}>{pakRoot || "（尚未设置）"}</strong></span><button className="panel-btn" onClick={async () => { const path = await open({ directory: true, multiple: false }); if (typeof path === "string") onPakRootChange(path); }}>📁 选择</button></div>
+            <div className="persist-row download-dir-row"><span className="download-dir-label">游戏根目录：<strong className="download-dir-path" title={pakRoot}>{pakRoot || "（尚未设置）"}</strong></span><button className="panel-btn" onClick={() => void choosePakLauncher()}>📁 选择</button></div>
             <div className="persist-row download-dir-row"><span className="download-dir-label">生效目录（自动推算）：<strong className="download-dir-path" title={pakActive}>{pakActive || "（请先选择游戏根目录）"}</strong></span></div>
             <div className="persist-row download-dir-row"><span className="download-dir-label">停用目录：<strong className="download-dir-path" title={pakDisabled}>{pakDisabled || "（尚未设置）"}</strong></span><button className="panel-btn" onClick={async () => { const path = await open({ directory: true, multiple: false }); if (typeof path === "string") onPakDisabledChange(path); }}>📁 选择</button></div>
             <div className="persist-desc pak-path-hints">
-              <div>游戏根目录：请选择游戏安装根目录，即 NTELauncher.exe 所在的文件夹。不同服务器的启动程序名称可能不同，但名称中应包含 Launcher。</div>
+              <div>游戏根目录：请选择异环游戏启动程序（名称包含 Launcher 的 exe 文件，非 Aurora）；程序会向上查找 Neverness To Everness 文件夹并自动识别根目录。不同服务器的启动程序可能位于不同层级。</div>
               <div>生效目录：无需填写，根据游戏根目录自动推算；目录不存在时不会自动创建。</div>
               <div>停用目录：请选择已存在的文件夹，且不能与生效目录相同或互相包含，此为必须项，异环 PAK MOD 的禁用需要将 MOD 移出生效目录。</div>
               <div>启动方式：修改游戏根目录不会改变启动设置，请单独配置 Aurora Launcher。</div>
             </div>
+            {pakRootSelectionError && <p role="alert">{pakRootSelectionError}</p>}
             {pakPathError && <p role="alert">{pakPathError}</p>}
           </>}
           {activeGameId !== "neverness" && <p className="persist-desc">
