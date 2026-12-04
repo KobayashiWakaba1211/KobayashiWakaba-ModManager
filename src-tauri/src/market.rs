@@ -435,12 +435,13 @@ pub async fn market_mods(category_id: u32, sort: String, page: u32) -> Result<Ma
     let (gb_game_id, _) = gb_ids_for_game(&cfg.active_game_id)?;
     if category_id == 0 {
         // Subfeed 端点固定 15 条/页（不支持 _nPerpage），为铺满网格拼接多页：
-        // 前端页码 page 对应 Subfeed 的 [page, page+N) 连续页，合并去重
+        // 前端页码 page 对应 Subfeed 连续不重叠的 4 页，合并去重
         const SUBFEED_PAGE_SIZE: u32 = 15;
         let pages_to_fetch = MARKET_PER_PAGE.div_ceil(SUBFEED_PAGE_SIZE);
+        let start_page = (page - 1) * pages_to_fetch + 1;
         let mut all: Vec<MarketMod> = Vec::new();
         let mut last_page_full = false;
-        for p in page..page + pages_to_fetch {
+        for p in start_page..start_page + pages_to_fetch {
             let url = format!(
                 "{GB_API}Game/{gb_game_id}/Subfeed?_csvModelInclusions=Mod&_sSort=default&_nPage={p}"
             );
@@ -456,7 +457,7 @@ pub async fn market_mods(category_id: u32, sort: String, page: u32) -> Result<Ma
                 break; // 后面没有更多页了
             }
         }
-        let has_more = last_page_full && all.len() >= MARKET_PER_PAGE as usize;
+        let has_more = last_page_full && !all.is_empty();
         let total = all.len() as u32;
         return Ok(MarketModList {
             records: all,
@@ -715,9 +716,20 @@ pub async fn market_download(
     gb_mod_id: u32,
     page_url: String,
     pak_disabled: Option<String>,
+    game_id: Option<String>,
 ) -> Result<String, String> {
     let is_pak = pak_disabled.is_some();
-    if !is_pak && crate::config::load_config().active_game_id == "neverness" {
+    let cfg_snapshot = crate::config::load_config();
+    // 在开始下载前锁定目标游戏 ID，避免下载途中切换游戏导致市场来源记错游戏
+    let target_game_id = if is_pak {
+        "neverness".to_string()
+    } else {
+        game_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| cfg_snapshot.active_game_id.clone())
+    };
+    if !is_pak && target_game_id == "neverness" {
         return Err("异环 Mod 必须使用 PAK 安装流程".into());
     }
     if is_pak && !["zip", "7z", "rar"].iter().any(|ext| std::path::Path::new(&filename).extension().is_some_and(|value| value.eq_ignore_ascii_case(ext))) {
@@ -819,14 +831,33 @@ pub async fn market_download(
         return Err("下载内容为空".into());
     }
 
-    // 复用导入逻辑：解压安装到 mods/<角色>/<Mod名>
-    let result = if let Some(ref disabled) = pak_disabled {
-        crate::pak::pak_import(mods_path.clone(), disabled.clone(), tmp_path.to_string_lossy().into_owned(), character.clone(), mod_name.clone())
-            .map(|()| mod_name.clone())
-    } else {
-        crate::import_mod::import_mod_named(&mods_path, &tmp_path.to_string_lossy(), &character, &mod_name)
-    };
-    let installed = result?;
+    // 复用导入逻辑：在阻塞线程池解压安装到 mods/<角色>/<Mod名>
+    let mods_path_owned = mods_path.clone();
+    let pak_disabled_owned = pak_disabled.clone();
+    let tmp_path_str = tmp_path.to_string_lossy().into_owned();
+    let character_owned = character.clone();
+    let mod_name_owned = mod_name.clone();
+    let installed = tokio::task::spawn_blocking(move || {
+        if let Some(disabled) = pak_disabled_owned {
+            crate::pak::pak_import_blocking(
+                mods_path_owned,
+                disabled,
+                tmp_path_str,
+                character_owned,
+                mod_name_owned.clone(),
+            )
+            .map(|()| mod_name_owned)
+        } else {
+            crate::import_mod::import_mod_named(
+                &mods_path_owned,
+                &tmp_path_str,
+                &character_owned,
+                &mod_name_owned,
+            )
+        }
+    })
+    .await
+    .map_err(|e| format!("安装任务异常: {e}"))??;
     // 尽力而为：把下载页预览图保存为 mod 封面（失败不影响安装结果）
     if let Some(cover_url) = cover_url.filter(|url| !url.trim().is_empty()) {
         {
@@ -845,11 +876,10 @@ pub async fn market_download(
         );
     }
 
-    // 记录安装来源（更新检测用）：异环安装固定写入异环，避免下载期间切换游戏导致归属错误。
+    // 记录安装来源（使用下载开始时锁定的 target_game_id，防止中途切换游戏错位）
     {
         let mut cfg = crate::config::load_config();
-        let game_id = if is_pak { "neverness".to_string() } else { cfg.active_game_id.clone() };
-        if let Some(game) = cfg.games.iter_mut().find(|g| g.id == game_id) {
+        if let Some(game) = cfg.games.iter_mut().find(|g| g.id == target_game_id) {
             let rel_path = format!("{character}/{installed}");
             game.market_sources.insert(
                 rel_path,

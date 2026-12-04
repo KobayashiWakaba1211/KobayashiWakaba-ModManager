@@ -56,8 +56,9 @@ pub fn set_mod_enabled(mods_path: &str, character: &str, mod_name: &str, enabled
 
     // 联动 Persist Bridge（如果该 mod 被 persist 托管）
     // root = mods_path 的父目录（游戏根目录）
-    if let Some(root) = Path::new(mods_path).parent() {
-        let _ = crate::persist::sync_mod_toggle(root, &target, enabled);
+    let mods_root = Path::new(mods_path);
+    if let Some(root) = mods_root.parent() {
+        let _ = crate::persist::sync_mod_toggle_at(root, mods_root, &target, enabled);
     }
 
     Ok(())

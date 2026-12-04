@@ -73,8 +73,8 @@ pub fn focus_other_window(title: &str) -> bool {
     unsafe {
         use windows_sys::Win32::Foundation::{HWND, LPARAM};
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
-            SW_RESTORE, SetForegroundWindow, ShowWindow,
+            EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+            SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
         };
 
         struct Ctx<'a> {
@@ -115,7 +115,12 @@ pub fn focus_other_window(title: &str) -> bool {
         };
         EnumWindows(Some(cb), &mut ctx as *mut Ctx as LPARAM);
         if !ctx.found.is_null() {
-            ShowWindow(ctx.found, SW_RESTORE);
+            // 仅在最小化时还原，避免把用户最大化的窗口强行缩小
+            if IsIconic(ctx.found) != 0 {
+                ShowWindow(ctx.found, SW_RESTORE);
+            } else {
+                ShowWindow(ctx.found, SW_SHOW);
+            }
             SetForegroundWindow(ctx.found);
             return true;
         }

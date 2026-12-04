@@ -363,8 +363,7 @@ pub fn pak_add_character(active: String, disabled: String, name: String) -> Resu
     fs::create_dir(a.join(name)).map_err(|e| format!("创建角色目录失败: {e}"))
 }
 
-#[tauri::command]
-pub fn pak_scan(active: String, disabled: String) -> Result<Vec<PakEntry>, String> {
+pub fn pak_scan_blocking(active: String, disabled: String) -> Result<Vec<PakEntry>, String> {
     let _guard = PAK_LOCK.lock().map_err(|e| e.to_string())?;
     let (a, b) = roots(&active, &disabled)?; let mut output: Vec<PakEntry> = Vec::new();
     for (root, enabled) in [(&a, true), (&b, false)] {
@@ -390,6 +389,13 @@ pub fn pak_scan(active: String, disabled: String) -> Result<Vec<PakEntry>, Strin
     for e in &output { *counts.entry((e.character.to_lowercase(), e.name.to_lowercase())).or_insert(0usize) += 1; }
     for e in &mut output { e.conflict = counts.get(&(e.character.to_lowercase(), e.name.to_lowercase())).copied().unwrap_or(0) > 1; }
     output.sort_by(|a,b| (&a.character, &a.name, a.enabled).cmp(&(&b.character, &b.name, b.enabled))); Ok(output)
+}
+
+#[tauri::command]
+pub async fn pak_scan(active: String, disabled: String) -> Result<Vec<PakEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || pak_scan_blocking(active, disabled))
+        .await
+        .map_err(|e| format!("扫描任务异常: {e}"))?
 }
 
 fn extract_pak_zip(source: &Path, target: &Path) -> Result<(), String> {
@@ -459,9 +465,15 @@ fn extract_pak_archive(source: &Path, target: &Path) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn pak_import(active: String, disabled: String, source: String, character: String, name: String) -> Result<(), String> {
-    let _guard = PAK_LOCK.lock().map_err(|e| e.to_string())?;
-    let (a,b) = roots(&active, &disabled)?;
+pub async fn pak_import(active: String, disabled: String, source: String, character: String, name: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || pak_import_blocking(active, disabled, source, character, name))
+        .await
+        .map_err(|e| format!("导入任务异常: {e}"))?
+}
+
+/// 在临时目录完成解压/复制与三件套校验，再获取 PAK_LOCK 落盘，避免长耗时解压阻塞其他操作。
+pub(crate) fn pak_import_blocking(active: String, disabled: String, source: String, character: String, name: String) -> Result<(), String> {
+    let (a, b) = roots(&active, &disabled)?;
     let source_meta = fs::symlink_metadata(&source).map_err(|e| e.to_string())?;
     if is_link(&source_meta) { return Err("导入源不支持链接或重解析点".into()); }
     let source = fs::canonicalize(source).map_err(|e| e.to_string())?;
@@ -470,18 +482,32 @@ pub fn pak_import(active: String, disabled: String, source: String, character: S
     let is_archive = source.is_file() && ["zip", "7z", "rar"].contains(&ext.as_str());
     if !source.is_dir() && !is_archive { return Err("仅支持已解压的文件夹或 zip / 7z / rar 压缩包".into()); }
     if !is_archive { groups(&source)?; }
-    let target = safe_child(&a, &character, &name)?; let other = safe_child(&b, &character, &name)?;
-    if target.exists() || other.exists() { return Err("已存在同名 Mod，未覆盖".into()); }
-    let parent = target.parent().ok_or("无效目标目录")?; fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    let staging = tempfile::Builder::new().prefix(".pak-import-").tempdir_in(parent).map_err(|e| e.to_string())?;
+    {
+        let _guard = PAK_LOCK.lock().map_err(|e| e.to_string())?;
+        let target = safe_child(&a, &character, &name)?;
+        let other = safe_child(&b, &character, &name)?;
+        if target.exists() || other.exists() { return Err("已存在同名 Mod，未覆盖".into()); }
+    }
+    let staging = tempfile::Builder::new().prefix("emm-pak-import-").tempdir().map_err(|e| format!("创建临时目录失败: {e}"))?;
     let copied = staging.path().join("content");
     if is_archive {
         extract_pak_archive(&source, &copied)?;
         validate_pak_tree(&copied)?;
     } else { copy_tree(&source, &copied)?; }
     groups(&copied)?;
+
+    let _guard = PAK_LOCK.lock().map_err(|e| e.to_string())?;
+    let (a, b) = roots(&active, &disabled)?;
+    let target = safe_child(&a, &character, &name)?;
+    let other = safe_child(&b, &character, &name)?;
     if target.exists() || other.exists() { return Err("目标已存在，未覆盖".into()); }
-    fs::rename(&copied, &target).map_err(|e| format!("完成导入失败: {e}"))?; Ok(())
+    let parent = target.parent().ok_or("无效目标目录")?;
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    match fs::rename(&copied, &target) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => move_cross_volume(&copied, &target),
+        Err(e) => Err(format!("完成导入失败: {e}")),
+    }
 }
 
 #[cfg(test)]
@@ -615,7 +641,7 @@ mod tests {
         fs::create_dir(&disabled)?;
         for ext in ["zip", "7z"] {
             let archive = Path::new(&base).join(format!("sample.{ext}"));
-            pak_import(active.to_string_lossy().into_owned(), disabled.to_string_lossy().into_owned(), archive.to_string_lossy().into_owned(), "角色".into(), ext.into())?;
+            pak_import_blocking(active.to_string_lossy().into_owned(), disabled.to_string_lossy().into_owned(), archive.to_string_lossy().into_owned(), "角色".into(), ext.into())?;
             for part in ["pak", "ucas", "utoc"] {
                 assert_eq!(fs::read(active.join(format!("角色/{ext}/wrapper/test.{part}")))?, format!("sample-{part}").as_bytes());
             }
@@ -624,7 +650,7 @@ mod tests {
             let extracted = tmp.path().join("rar-extracted");
             extract_pak_archive(Path::new(&rar), &extracted)?;
             assert_eq!(fs::read(extracted.join(".gitignore"))?, b"target\nCargo.lock\n");
-            assert!(pak_import(active.to_string_lossy().into_owned(), disabled.to_string_lossy().into_owned(), rar, "角色".into(), "rar".into()).is_err());
+            assert!(pak_import_blocking(active.to_string_lossy().into_owned(), disabled.to_string_lossy().into_owned(), rar, "角色".into(), "rar".into()).is_err());
             assert!(!active.join("角色/rar").exists());
         }
         Ok(())
@@ -642,14 +668,14 @@ mod tests {
             writer.write_all(b"test")?;
         }
         writer.finish()?;
-        pak_import(active.to_string_lossy().into_owned(), disabled.to_string_lossy().into_owned(), archive.to_string_lossy().into_owned(), "角色".into(), "模组".into())?;
+        pak_import_blocking(active.to_string_lossy().into_owned(), disabled.to_string_lossy().into_owned(), archive.to_string_lossy().into_owned(), "角色".into(), "模组".into())?;
         assert!(active.join("角色/模组/wrapper/inner/test.pak").exists(), "嵌套结构应原样保留");        // 无 PAK 的压缩包应被拒绝
         let empty = tmp.path().join("empty.zip");
         let mut writer = zip::ZipWriter::new(fs::File::create(&empty)?);
         writer.start_file("readme.txt", zip::write::SimpleFileOptions::default())?;
         writer.write_all(b"nothing")?;
         writer.finish()?;
-        assert!(pak_import(active.to_string_lossy().into_owned(), disabled.to_string_lossy().into_owned(), empty.to_string_lossy().into_owned(), "角色".into(), "其他".into()).is_err());
+        assert!(pak_import_blocking(active.to_string_lossy().into_owned(), disabled.to_string_lossy().into_owned(), empty.to_string_lossy().into_owned(), "角色".into(), "其他".into()).is_err());
         Ok(())
     }
     #[test]
@@ -690,12 +716,12 @@ mod tests {
         let a = active.to_string_lossy().into_owned();
         let b = disabled.to_string_lossy().into_owned();
         save_market_cover(&a, &b, "角色", "模组", b"cover", "jpg")?;
-        assert_eq!(pak_scan(a.clone(), b.clone())?[0].cover, "_cover.jpg");
+        assert_eq!(pak_scan_blocking(a.clone(), b.clone())?[0].cover, "_cover.jpg");
         fs::create_dir(dir.join("nested"))?;
         fs::write(dir.join("nested/preview.png"), b"existing")?;
         save_market_cover(&a, &b, "角色", "模组", b"replacement", "jpg")?;
         assert_eq!(fs::read(dir.join("_cover.jpg"))?, b"cover");
-        assert_eq!(pak_scan(a, b)?[0].cover, "nested/preview.png");
+        assert_eq!(pak_scan_blocking(a, b)?[0].cover, "nested/preview.png");
         Ok(())
     }
     #[test]
@@ -712,14 +738,14 @@ mod tests {
         let a = active.to_string_lossy().into_owned();
         let d = disabled.to_string_lossy().into_owned();
         let save = |enabled, data: &str| pak_save_cover(a.clone(), d.clone(), "角色".into(), "模组".into(), enabled, data.into());
-        assert_eq!(pak_scan(a.clone(), d.clone())?[0].cover, "内层/preview.png");
+        assert_eq!(pak_scan_blocking(a.clone(), d.clone())?[0].cover, "内层/preview.png");
         assert!(save(true, "bm90IGFuIGltYWdl").is_err());
         save(true, "iVBORw0KGgo=")?;
         save(true, "iVBORw0KGgoBAg==")?;
         assert_eq!(fs::read(active.join("角色/模组/preview.png"))?, b"\x89PNG\r\n\x1a\n\x01\x02");
-        assert_eq!(pak_scan(a.clone(), d.clone())?[0].cover, "preview.png");
+        assert_eq!(pak_scan_blocking(a.clone(), d.clone())?[0].cover, "preview.png");
         pak_toggle(a.clone(), d.clone(), "角色".into(), "模组".into(), false)?;
-        let entry = pak_scan(a.clone(), d.clone())?.remove(0);
+        let entry = pak_scan_blocking(a.clone(), d.clone())?.remove(0);
         assert!(!entry.enabled);
         assert_eq!(entry.cover, "preview.png");
         save(false, "iVBORw0KGgo=")?;
@@ -764,12 +790,12 @@ mod tests {
         let mut writer = zip::ZipWriter::new(fs::File::create(&archive)?);
         for ext in ["pak", "ucas", "utoc"] { writer.start_file(format!("nested/test.{ext}"), zip::write::SimpleFileOptions::default())?; writer.write_all(b"test")?; }
         writer.finish()?;
-        pak_import(active.to_string_lossy().into_owned(), disabled.to_string_lossy().into_owned(), archive.to_string_lossy().into_owned(), "角色".into(), "Mod".into())?;
+        pak_import_blocking(active.to_string_lossy().into_owned(), disabled.to_string_lossy().into_owned(), archive.to_string_lossy().into_owned(), "角色".into(), "Mod".into())?;
         assert!(active.join("角色/Mod/nested/test.pak").exists());
         let bad = tmp.path().join("bad.zip");
         let mut writer = zip::ZipWriter::new(fs::File::create(&bad)?);
         writer.start_file("../escape.pak", zip::write::SimpleFileOptions::default())?; writer.write_all(b"test")?; writer.finish()?;
-        assert!(pak_import(active.to_string_lossy().into_owned(), disabled.to_string_lossy().into_owned(), bad.to_string_lossy().into_owned(), "角色".into(), "坏包".into()).is_err());
+        assert!(pak_import_blocking(active.to_string_lossy().into_owned(), disabled.to_string_lossy().into_owned(), bad.to_string_lossy().into_owned(), "角色".into(), "坏包".into()).is_err());
         assert!(!tmp.path().join("escape.pak").exists());
         Ok(())
     }
@@ -780,9 +806,9 @@ mod tests {
         fs::create_dir(&active)?; fs::create_dir(&disabled)?; fs::create_dir(&source)?;
         for ext in ["pak", "ucas", "utoc"] { fs::write(source.join(format!("test.{ext}")), ext)?; }
         let a = active.to_string_lossy().to_string(); let d = disabled.to_string_lossy().to_string(); let s = source.to_string_lossy().to_string();
-        pak_import(a.clone(), d.clone(), s.clone(), "角色".into(), "模组".into())?;
-        assert_eq!(pak_scan(a.clone(), d.clone())?.len(), 1);
-        assert!(pak_import(a.clone(), d.clone(), s, "角色".into(), "模组".into()).is_err());
+        pak_import_blocking(a.clone(), d.clone(), s.clone(), "角色".into(), "模组".into())?;
+        assert_eq!(pak_scan_blocking(a.clone(), d.clone())?.len(), 1);
+        assert!(pak_import_blocking(a.clone(), d.clone(), s, "角色".into(), "模组".into()).is_err());
         pak_toggle(a.clone(), d.clone(), "角色".into(), "模组".into(), false)?;
         assert!(disabled.join("角色/模组/test.pak").exists());
         pak_toggle(a, d, "角色".into(), "模组".into(), true)?;
@@ -839,7 +865,7 @@ mod tests {
             for ext in ["pak", "ucas", "utoc"] { fs::write(folder.join(format!("test.{ext}")), ext)?; }
         }
         let incomplete = a.join("角色").join("不完整"); fs::create_dir_all(&incomplete)?; fs::write(incomplete.join("test.pak"), "x")?;
-        let entries = pak_scan(a.to_string_lossy().to_string(), b.to_string_lossy().to_string())?;
+        let entries = pak_scan_blocking(a.to_string_lossy().to_string(), b.to_string_lossy().to_string())?;
         assert_eq!(entries.iter().filter(|e| e.conflict).count(), 2);
         assert!(entries.iter().any(|e| e.name == "不完整" && e.error.is_some()));
         Ok(())
@@ -1177,7 +1203,7 @@ pub fn pak_list_presets() -> Vec<crate::config::PakPreset> {
 pub fn pak_save_preset(active: String, disabled: String, name: String) -> Result<(), String> {
     let name = name.trim();
     if name.is_empty() { return Err("预设名称不能为空".into()); }
-    let entries = pak_scan(active, disabled)?;
+    let entries = pak_scan_blocking(active, disabled)?;
     for entry in &entries {
         if entry.conflict { return Err(format!("存在同名目录冲突：{}/{}，请处理后再保存", entry.character, entry.name)); }
         if let Some(error) = &entry.error { return Err(format!("无法保存 {}/{}：{}", entry.character, entry.name, error)); }

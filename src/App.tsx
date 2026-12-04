@@ -7,7 +7,6 @@ import { open, confirm } from "@tauri-apps/plugin-dialog";
 import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
-import { LogicalSize } from "@tauri-apps/api/dpi";
 import { BUILTIN_COVERS } from "./builtinCovers";
 import "./App.css";
 
@@ -683,20 +682,27 @@ function App() {
   useEffect(() => {
     let cancelled = false;
     let unlisten: (() => void) | undefined;
+    let lastFocusRefreshAt = 0;
     const onRefresh = () => {
       refreshRevision.current++;
       void refreshGames().then(() => refresh(true)).catch((e) => { if (!cancelled) setError(String(e)); });
+    };
+    const onFocusRefresh = () => {
+      const now = Date.now();
+      if (now - lastFocusRefreshAt < 2500) return;
+      lastFocusRefreshAt = now;
+      onRefresh();
     };
     // 作用域限定监听：只接收显式发给主窗口的事件，悬浮窗发给自己的通知不会到达这里
     void getCurrentWebviewWindow().listen("overlay-state-changed", onRefresh).then((un) => {
       if (cancelled) un();
       else unlisten = un;
     }).catch((e) => { if (!cancelled) setError(String(e)); });
-    window.addEventListener("focus", onRefresh);
+    window.addEventListener("focus", onFocusRefresh);
     return () => {
       cancelled = true;
       unlisten?.();
-      window.removeEventListener("focus", onRefresh);
+      window.removeEventListener("focus", onFocusRefresh);
     };
   }, []);
 
@@ -797,47 +803,7 @@ function App() {
     };
   }, [activeGameId]);
 
-  // 窗口尺寸：启动时恢复上次大小，否则用默认 1440x900 并居中
-  useEffect(() => {
-    let unlisten: (() => void) | undefined;
-    (async () => {
-      try {
-        const win = getCurrentWindow();
-        const saved = localStorage.getItem("qaqm.window.size");
-        if (saved) {
-          const { width, height } = JSON.parse(saved);
-          if (width > 0 && height > 0) {
-            await win.setSize(new LogicalSize(width, height));
-          }
-        } else {
-          await win.setSize(new LogicalSize(1440, 900));
-          await win.center();
-        }
-        // 记住用户调整后的尺寸（防抖保存）
-        let timer: number | undefined;
-        unlisten = await win.onResized(({ payload }) => {
-          if (timer) window.clearTimeout(timer);
-          timer = window.setTimeout(async () => {
-            try {
-              const scale = await win.scaleFactor();
-              const w = Math.round(payload.width / scale);
-              const h = Math.round(payload.height / scale);
-              if (w > 400 && h > 300) {
-                localStorage.setItem("qaqm.window.size", JSON.stringify({ width: w, height: h }));
-              }
-            } catch {
-              /* ignore */
-            }
-          }, 600);
-        });
-      } catch {
-        /* 非 Tauri 环境忽略 */
-      }
-    })();
-    return () => {
-      if (unlisten) unlisten();
-    };
-  }, []);
+  // 窗口尺寸已统一由 Rust 端（config.json）保存与恢复，此处不再重复读写 localStorage。
 
   async function handleSwitchGame(id: string) {
     setError("");
@@ -1181,7 +1147,11 @@ function App() {
         >
           {activeGameId === "neverness" ? (pakPathError ? "游戏根目录无效（点击设置）" : !pakActive ? "未配置游戏根目录（点击设置）" : !pakDisabled ? "未配置停用目录（点击设置）" : pakActive) : (modsPath || "未配置 Mods 目录（点击设置）")}
         </span>
-        <button onClick={() => invoke("open_overlay").catch((e) => setError(String(e)))}>
+        <button
+          disabled={activeGameId === "neverness"}
+          title={activeGameId === "neverness" ? "《异环》暂不支持悬浮窗" : "打开游戏内悬浮窗"}
+          onClick={() => invoke("open_overlay").catch((e) => setError(String(e)))}
+        >
           打开悬浮窗
         </button>
       </header>
@@ -1346,7 +1316,11 @@ function App() {
               initialChar={selectedChar}
               heroScale={marketHeroScale}
               cardSize={marketCardSize}
-              onInstalled={refresh}
+              onInstalled={(installedGameId) => {
+                if (activeGameRef.current === installedGameId) {
+                  void refresh();
+                }
+              }}
               setMsg={setMsg}
               setError={setError}
               dlTasks={dlTasks}
@@ -3211,13 +3185,19 @@ function CharacterDetailView({
   const baseMods = group.mods.filter((m) => !modSections[m.rel_path]);
   const baseEnabled = baseMods.filter((m) => m.enabled).length;
 
+  const sectionSubmittingRef = useRef(false);
+
   async function handleAddSection() {
+    if (sectionSubmittingRef.current) return;
     const name = newSectionName.trim();
     if (!name) {
       setAddingSection(false);
       setNewSectionName("");
       return;
     }
+    sectionSubmittingRef.current = true;
+    setAddingSection(false);
+    setNewSectionName("");
     try {
       const created = await invoke<CharacterSection>("add_section", {
         character: group.name,
@@ -3225,10 +3205,10 @@ function CharacterDetailView({
       });
       setSections((prev) => [...prev, created]);
       setActiveSection(created.id);
-      setAddingSection(false);
-      setNewSectionName("");
     } catch (e) {
       setSaveMsg(`新增分类失败：${String(e)}`);
+    } finally {
+      sectionSubmittingRef.current = false;
     }
   }
 
@@ -3236,6 +3216,9 @@ function CharacterDetailView({
     try {
       await invoke("delete_section", { id });
       setSections((prev) => prev.filter((s) => s.id !== id));
+      setModSections((prev) =>
+        Object.fromEntries(Object.entries(prev).filter(([, secId]) => secId !== id)),
+      );
       if (activeSection === id) setActiveSection("base");
     } catch (e) {
       setSaveMsg(`删除分类失败：${String(e)}`);
@@ -3516,7 +3499,10 @@ function CharacterDetailView({
                   value={newSectionName}
                   onChange={(e) => setNewSectionName(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === "Enter") handleAddSection();
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      void handleAddSection();
+                    }
                     if (e.key === "Escape") {
                       setAddingSection(false);
                       setNewSectionName("");
@@ -4376,7 +4362,7 @@ function MarketView({
   heroScale: number;
   /** 小卡片宽度 px（系统设置可调） */
   cardSize: number;
-  onInstalled: () => void;
+  onInstalled: (installedGameId: string) => void;
   setMsg: (s: string) => void;
   setError: (s: string) => void;
   /** 进行中的下载任务（全局下载中心数据源） */
@@ -4625,9 +4611,10 @@ function MarketView({
         // 记录安装来源（更新检测用）
         gbModId: d.id,
         pageUrl: d.url,
+        gameId,
       });
       setMsg(`已安装到 ${installed}`);
-      onInstalled();
+      onInstalled(gameId);
       onTaskEnd(
         taskId,
         "done",
@@ -4673,7 +4660,8 @@ function MarketView({
   }
 
   const activeCat = categories.find((c) => c.id === catId);
-  const totalPages = list ? Math.max(1, Math.ceil(list.total / (term ? 15 : 24))) : 1;
+  const perPage = term ? 60 : 50;
+  const totalPages = list ? Math.max(1, Math.ceil(list.total / perPage)) : 1;
 
   return (
     <div className="market-view">
@@ -4898,10 +4886,12 @@ function MarketView({
               ← 上一页
             </button>
             <span>
-              第 {page} / {Math.max(totalPages, page)} 页
+              {catId === 0 && !term
+                ? `第 ${page} 页`
+                : `第 ${page} / ${Math.max(totalPages, page)} 页`}
             </span>
             <button
-              disabled={!list.has_more && page >= totalPages}
+              disabled={catId === 0 && !term ? !list.has_more : !list.has_more && page >= totalPages}
               onClick={() => setPage((p) => p + 1)}
             >
               下一页 →
@@ -5584,7 +5574,7 @@ function AboutView() {
   const AUTHOR_URL = "https://github.com/KobayashiWakaba1211";
   // 版本号从运行时读取（tauri.conf.json 的 version），避免手动同步遗漏；
   // 读取失败时回退到打包时的常量（tauri build 会注入 TAURI_ENV_* ？不可靠，故再留一份手写兜底）
-  const FALLBACK_VERSION = "0.1.4";
+  const FALLBACK_VERSION = "0.4.0";
   const [appVersion, setAppVersion] = useState(FALLBACK_VERSION);
 
   // 完整许可清单：悬浮预览 + 点击打开 txt

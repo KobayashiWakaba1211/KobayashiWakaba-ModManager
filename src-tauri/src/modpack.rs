@@ -669,14 +669,14 @@ pub fn import(
     if let Some(game_root) = target_mods.parent() {
         if persist_enabled {
             for dir in &installed_dirs {
-                if let Ok(n) = crate::persist::migrate_mod_dir(game_root, dir) {
+                if let Ok(n) = crate::persist::migrate_mod_dir_at(game_root, target_mods, dir) {
                     if n > 0 {
                         persist_touched += 1;
                     }
                 }
             }
             if !installed_dirs.is_empty() {
-                let _ = crate::persist::rebuild_active_includes(game_root);
+                let _ = crate::persist::rebuild_active_includes_at(game_root, target_mods);
             }
         } else {
             for dir in &installed_dirs {

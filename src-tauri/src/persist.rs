@@ -76,14 +76,11 @@ fn parse_local_persist_declarations(content: &str) -> Vec<(String, String)> {
     let mut decls: Vec<(String, String)> = Vec::new();
     for line in content.replace("\r\n", "\n").split('\n') {
         let trimmed = line.trim_start();
-        if !trimmed.starts_with("global persist $") {
+        let Some(after_prefix) = strip_global_persist_prefix(trimmed) else {
             continue;
-        }
-        // 匹配 global persist $var = value
-        let rest = trimmed.trim_start_matches("global persist").trim_start();
-        if let Some(rest) = rest.strip_prefix('$') {
-            let eq_pos = rest.find('=');
-            if let Some(eq) = eq_pos {
+        };
+        if let Some(rest) = after_prefix.strip_prefix('$') {
+            if let Some(eq) = rest.find('=') {
                 let var = rest[..eq].trim();
                 let val = rest[eq + 1..].trim();
                 // 校验变量名
@@ -97,6 +94,22 @@ fn parse_local_persist_declarations(content: &str) -> Vec<(String, String)> {
         }
     }
     decls
+}
+
+/// 大小写不敏感匹配 `global persist ` 声明前缀，返回 `$...` 起始切片
+fn strip_global_persist_prefix(trimmed: &str) -> Option<&str> {
+    let rest = trimmed.get(..6).filter(|s| s.eq_ignore_ascii_case("global"))?;
+    let _ = rest;
+    let after_global = trimmed[6..].trim_start();
+    let after_persist = after_global
+        .get(..7)
+        .filter(|s| s.eq_ignore_ascii_case("persist"))?;
+    let _ = after_persist;
+    let tail = &after_global[7..];
+    if tail.is_empty() || !tail.starts_with(char::is_whitespace) {
+        return None;
+    }
+    Some(tail.trim_start())
 }
 
 fn is_valid_var_name(s: &str) -> bool {
@@ -167,15 +180,10 @@ fn apply_persist_bridge(content: &str, descriptor: &PersistDescriptor, decls: &[
         // 是否 global persist 声明行
         let is_decl_line = {
             let trimmed = line.trim_start();
-            if trimmed.starts_with("global persist $") {
-                let rest = trimmed.trim_start_matches("global persist").trim_start();
-                if let Some(rest) = rest.strip_prefix('$') {
-                    if let Some(eq) = rest.find('=') {
-                        let var = rest[..eq].trim().to_lowercase();
-                        persist_names.contains(&var)
-                    } else {
-                        false
-                    }
+            if let Some(rest) = strip_global_persist_prefix(trimmed).and_then(|s| s.strip_prefix('$')) {
+                if let Some(eq) = rest.find('=') {
+                    let var = rest[..eq].trim().to_lowercase();
+                    persist_names.contains(&var)
                 } else {
                     false
                 }
@@ -208,34 +216,40 @@ fn apply_persist_bridge(content: &str, descriptor: &PersistDescriptor, decls: &[
     next_lines.join("\n")
 }
 
-/// 在单行内替换 $var 引用（负向后顾：$ 前面不能是字母/数字/下划线/反斜杠）
+/// 在单行内替换 $var 引用（大小写不敏感；负向后顾：$ 前面不能是字母/数字/下划线/反斜杠）
 fn replace_var_refs(line: &str, var: &str, namespace: &str) -> String {
     let replacement = format!("$\\{namespace}\\{var}");
     let mut out = String::new();
-    let bytes: Vec<char> = line.chars().collect();
+    let chars: Vec<char> = line.chars().collect();
+    let var_chars: Vec<char> = var.chars().collect();
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == '$' {
+    while i < chars.len() {
+        if chars[i] == '$' {
             // 检查前一个字符
             let prev_ok = i == 0
-                || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == '_' || bytes[i - 1] == '\\');
-            // 尝试匹配 var
-            let rest: String = bytes[i + 1..].iter().collect();
-            if prev_ok && rest.starts_with(var) {
+                || !(chars[i - 1].is_ascii_alphanumeric() || chars[i - 1] == '_' || chars[i - 1] == '\\');
+            // 大小写不敏感匹配 var（3DMigoto 变量名不区分大小写）
+            let end = i + 1 + var_chars.len();
+            if prev_ok
+                && end <= chars.len()
+                && chars[i + 1..end]
+                    .iter()
+                    .zip(var_chars.iter())
+                    .all(|(a, b)| a.eq_ignore_ascii_case(b))
+            {
                 // 检查 var 后面的字符是单词边界
-                let after = bytes.get(i + 1 + var.len());
-                let boundary_ok = match after {
+                let boundary_ok = match chars.get(end) {
                     None => true,
                     Some(c) => !(c.is_ascii_alphanumeric() || *c == '_'),
                 };
                 if boundary_ok {
                     out.push_str(&replacement);
-                    i += 1 + var.len();
+                    i = end;
                     continue;
                 }
             }
         }
-        out.push(bytes[i]);
+        out.push(chars[i]);
         i += 1;
     }
     out
@@ -399,10 +413,8 @@ pub fn collect_hosted_state_files(mod_dir: &Path) -> Vec<String> {
 
 // ===== 核心迁移：托管一个 mod 目录 =====
 
-/// 对一个 mod 目录执行 persist bridge 托管（等价于原 ensurePersistBridgeMigrationForModDir）
-/// root = 游戏根目录（Mods 的上一层）
-pub fn migrate_mod_dir(root: &Path, mod_dir: &Path) -> Result<usize, String> {
-    let mods_root = root.join("Mods");
+/// 对指定 mods_root 下的 mod 目录执行 persist bridge 托管
+pub fn migrate_mod_dir_at(root: &Path, mods_root: &Path, mod_dir: &Path) -> Result<usize, String> {
     let d3dx_user_path = root.join("d3dx_user.ini");
     let d3dx_constants = read_d3dx_user_constants(&d3dx_user_path);
 
@@ -491,13 +503,13 @@ pub fn migrate_mod_dir(root: &Path, mod_dir: &Path) -> Result<usize, String> {
     }
 
     if generated_count > 0 {
-        rebuild_active_includes(root)?;
+        rebuild_active_includes_at(root, mods_root)?;
     }
 
     Ok(generated_count)
 }
 
-/// 跨文件引用改写：$\<orig_ns>\<var> → $\<bridge_ns>\<var>
+/// 跨文件引用改写：$\<orig_ns>\<var> → $\<bridge_ns>\<var>（大小写不敏感且检查变量边界）
 fn apply_external_bridge_refs(
     content: &str,
     mappings: &[(String, String, Vec<String>)],
@@ -510,7 +522,32 @@ fn apply_external_bridge_refs(
         for var in var_names {
             let from = format!("$\\{orig_ns}\\{var}");
             let to = format!("$\\{bridge_ns}\\{var}");
-            result = result.replace(&from, &to);
+            let chars: Vec<char> = result.chars().collect();
+            let from_chars: Vec<char> = from.chars().collect();
+            let mut next = String::with_capacity(result.len());
+            let mut i = 0;
+            while i < chars.len() {
+                let end = i + from_chars.len();
+                if end <= chars.len()
+                    && chars[i..end]
+                        .iter()
+                        .zip(from_chars.iter())
+                        .all(|(a, b)| a.eq_ignore_ascii_case(b))
+                {
+                    let boundary_ok = match chars.get(end) {
+                        None => true,
+                        Some(c) => !(c.is_ascii_alphanumeric() || *c == '_'),
+                    };
+                    if boundary_ok {
+                        next.push_str(&to);
+                        i = end;
+                        continue;
+                    }
+                }
+                next.push(chars[i]);
+                i += 1;
+            }
+            result = next;
         }
     }
     result
@@ -594,15 +631,18 @@ fn write_active_include(
     Ok(())
 }
 
-/// 重建 qaqm_persist_active.ini：扫描所有启用的 mod，收集其托管的 state 文件
-pub fn rebuild_active_includes(root: &Path) -> Result<(), String> {
-    let mods_root = root.join("Mods");
+/// 收集当前所有启用 Mod 托管的 state 文件集合
+fn collect_enabled_state_files(mods_root: &Path) -> HashSet<String> {
     let mut enabled: HashSet<String> = HashSet::new();
     if mods_root.is_dir() {
-        if let Ok(chars) = fs::read_dir(&mods_root) {
+        if let Ok(chars) = fs::read_dir(mods_root) {
             for char_entry in chars.flatten() {
                 let char_path = char_entry.path();
                 if !char_path.is_dir() {
+                    continue;
+                }
+                let char_name = char_entry.file_name().to_string_lossy().to_lowercase();
+                if char_name.starts_with("disabled") || char_name.starts_with("do not modify") || char_name == "qaqm" {
                     continue;
                 }
                 if let Ok(mods) = fs::read_dir(&char_path) {
@@ -619,23 +659,36 @@ pub fn rebuild_active_includes(root: &Path) -> Result<(), String> {
             }
         }
     }
+    enabled
+}
 
-    // recent = 现有 include 里非启用的
+/// 读取现有 qaqm_persist_active.ini 中按顺序记录的 state 文件名
+fn read_active_include_files(root: &Path) -> Vec<String> {
     let active_path = bridge_dir(root).join(PERSIST_ACTIVE_INCLUDE_FILE);
-    let mut recent: Vec<String> = Vec::new();
+    let mut files: Vec<String> = Vec::new();
     if let Ok(content) = fs::read_to_string(&active_path) {
         for line in content.lines() {
             let t = line.trim();
             if let Some(rest) = t.strip_prefix("include = ") {
                 let fname = rest.trim();
                 if let Some(f) = fname.split('\\').last() {
-                    if is_valid_state_file_name(f) && !enabled.contains(f) {
-                        recent.push(f.to_string());
+                    if is_valid_state_file_name(f) && !files.iter().any(|x| x == f) {
+                        files.push(f.to_string());
                     }
                 }
             }
         }
     }
+    files
+}
+
+/// 按指定 mods_root 重建 qaqm_persist_active.ini
+pub fn rebuild_active_includes_at(root: &Path, mods_root: &Path) -> Result<(), String> {
+    let enabled = collect_enabled_state_files(mods_root);
+    let recent: Vec<String> = read_active_include_files(root)
+        .into_iter()
+        .filter(|f| !enabled.contains(f))
+        .collect();
 
     let mut enabled_vec: Vec<String> = enabled.into_iter().collect();
     enabled_vec.sort();
@@ -722,14 +775,13 @@ fn remove_include_line(path: &Path, target: &str) -> Result<bool, String> {
 
 // ===== 公共 API（供 toggle 等调用） =====
 
-/// 迁移所有启用的 mod（遍历 Mods/角色/非DISABLED_mod，逐个托管）
-pub fn migrate_all_mods(root: &Path) -> Result<usize, String> {
-    let mods_root = root.join("Mods");
+/// 迁移指定 mods_root 下所有启用的 mod
+pub fn migrate_all_mods_at(root: &Path, mods_root: &Path) -> Result<usize, String> {
     if !mods_root.is_dir() {
         return Ok(0);
     }
     let mut total = 0usize;
-    if let Ok(chars) = fs::read_dir(&mods_root) {
+    if let Ok(chars) = fs::read_dir(mods_root) {
         for char_entry in chars.flatten() {
             let char_path = char_entry.path();
             if !char_path.is_dir() {
@@ -741,7 +793,7 @@ pub fn migrate_all_mods(root: &Path) -> Result<usize, String> {
                     if name.starts_with("DISABLED_") || !mod_entry.path().is_dir() {
                         continue;
                     }
-                    if let Ok(n) = migrate_mod_dir(root, &mod_entry.path()) {
+                    if let Ok(n) = migrate_mod_dir_at(root, mods_root, &mod_entry.path()) {
                         total += n;
                     }
                 }
@@ -751,14 +803,13 @@ pub fn migrate_all_mods(root: &Path) -> Result<usize, String> {
     Ok(total)
 }
 
-/// 还原所有 mod（把 .qaqm-persistbak 还原回原文件）
-pub fn restore_all_mods(root: &Path) -> Result<usize, String> {
-    let mods_root = root.join("Mods");
+/// 还原指定 mods_root 下所有 mod（把 .qaqm-persistbak 还原回原文件）
+pub fn restore_all_mods_at(_root: &Path, mods_root: &Path) -> Result<usize, String> {
     if !mods_root.is_dir() {
         return Ok(0);
     }
     let mut total = 0usize;
-    if let Ok(chars) = fs::read_dir(&mods_root) {
+    if let Ok(chars) = fs::read_dir(mods_root) {
         for char_entry in chars.flatten() {
             let char_path = char_entry.path();
             if !char_path.is_dir() {
@@ -883,15 +934,14 @@ pub fn mod_uses_persist(mod_dir: &Path) -> bool {
     dir_uses_managed_persist_bridge(mod_dir)
 }
 
-/// 启用/禁用 mod 时统一联动（root=游戏根目录，mod_dir=mod 目录）
-/// 注意：禁用前会先同步 d3dx_user 的最新值到 state 文件
-pub fn sync_mod_toggle(root: &Path, mod_dir: &Path, enabled: bool) -> Result<(), String> {
+/// 启用/禁用 mod 时统一联动（显式传入 mods_root，支持非 "Mods" 命名的目录）
+pub fn sync_mod_toggle_at(root: &Path, mods_root: &Path, mod_dir: &Path, enabled: bool) -> Result<(), String> {
     if enabled {
-        on_mod_enabled(root, mod_dir)
+        on_mod_enabled_at(root, mods_root, mod_dir)
     } else {
         // 禁用前先同步状态（把 d3dx_user 的最新值写回 state 文件）
         let _ = sync_persist_state_for_mod(root, mod_dir);
-        on_mod_disabled(root, mod_dir)
+        on_mod_disabled_at(root, mods_root, mod_dir)
     }
 }
 
@@ -958,70 +1008,45 @@ fn sync_persist_state_for_mod(root: &Path, mod_dir: &Path) -> Result<usize, Stri
     Ok(updated)
 }
 
-/// 启用 mod 后：把它的 state 文件加入 enabled（增量）
-pub fn on_mod_enabled(root: &Path, mod_dir: &Path) -> Result<(), String> {
+/// 按指定 mods_root 处理启用联动（仅把磁盘上实际启用的 Mod 归入 enabled，保持 recent 缓存可被淘汰）
+pub fn on_mod_enabled_at(root: &Path, mods_root: &Path, mod_dir: &Path) -> Result<(), String> {
     let state_files = collect_hosted_state_files(mod_dir);
     if state_files.is_empty() {
         return Ok(());
     }
-    // 读取现有 include，合并
-    let active_path = bridge_dir(root).join(PERSIST_ACTIVE_INCLUDE_FILE);
-    let mut enabled: Vec<String> = Vec::new();
-    let mut recent: Vec<String> = Vec::new();
-    if let Ok(content) = fs::read_to_string(&active_path) {
-        for line in content.lines() {
-            let t = line.trim();
-            if let Some(rest) = t.strip_prefix("include = ") {
-                if let Some(f) = rest.trim().split('\\').last() {
-                    if is_valid_state_file_name(f) {
-                        enabled.push(f.to_string());
-                    }
-                }
-            }
-        }
+    let mut enabled_set = collect_enabled_state_files(mods_root);
+    for f in &state_files {
+        enabled_set.insert(f.clone());
     }
-    // 把新启用的加入
-    for f in state_files {
-        // 从 recent 移除
-        recent.retain(|r| r != &f);
-        if !enabled.contains(&f) {
-            enabled.push(f);
-        }
-    }
-    enabled.sort();
-    write_active_include(root, &enabled, &recent, cache_size_limit())
+    let recent: Vec<String> = read_active_include_files(root)
+        .into_iter()
+        .filter(|f| !enabled_set.contains(f))
+        .collect();
+    let mut enabled_vec: Vec<String> = enabled_set.into_iter().collect();
+    enabled_vec.sort();
+    write_active_include(root, &enabled_vec, &recent, cache_size_limit())
 }
 
-/// 禁用 mod 后：把它的 state 文件移到 recent（缓存）
-pub fn on_mod_disabled(root: &Path, mod_dir: &Path) -> Result<(), String> {
+/// 按指定 mods_root 处理禁用联动（保持 recent 按最近停用顺序排列，使 cache_size 上限生效）
+pub fn on_mod_disabled_at(root: &Path, mods_root: &Path, mod_dir: &Path) -> Result<(), String> {
     let state_files = collect_hosted_state_files(mod_dir);
     if state_files.is_empty() {
         return Ok(());
     }
-    let active_path = bridge_dir(root).join(PERSIST_ACTIVE_INCLUDE_FILE);
-    let mut enabled: Vec<String> = Vec::new();
-    let mut recent: Vec<String> = Vec::new();
-    if let Ok(content) = fs::read_to_string(&active_path) {
-        for line in content.lines() {
-            let t = line.trim();
-            if let Some(rest) = t.strip_prefix("include = ") {
-                if let Some(f) = rest.trim().split('\\').last() {
-                    if is_valid_state_file_name(f) {
-                        enabled.push(f.to_string());
-                    }
-                }
-            }
-        }
-    }
-    // 从 enabled 移除，加入 recent
+    let mut enabled_set = collect_enabled_state_files(mods_root);
     for f in &state_files {
-        enabled.retain(|e| e != f);
-        if !recent.contains(f) {
-            recent.push(f.clone());
-        }
+        enabled_set.remove(f);
     }
-    enabled.sort();
-    write_active_include(root, &enabled, &recent, cache_size_limit())
+    let mut recent: Vec<String> = read_active_include_files(root)
+        .into_iter()
+        .filter(|f| !enabled_set.contains(f) && !state_files.contains(f))
+        .collect();
+    for f in state_files {
+        recent.push(f);
+    }
+    let mut enabled_vec: Vec<String> = enabled_set.into_iter().collect();
+    enabled_vec.sort();
+    write_active_include(root, &enabled_vec, &recent, cache_size_limit())
 }
 
 // ===== 单元测试 =====
@@ -1060,7 +1085,7 @@ mod tests {
 
     #[test]
     fn test_apply_persist_bridge() {
-        let content = "namespace = Foo\n[Constants]\nglobal persist $skirt = 0\n$skirt = 1\n[Draw]\ndraw = $skirt";
+        let content = "namespace = Foo\n[Constants]\nGlobal Persist $skirt = 0\n$SKIRT = 1\n[Draw]\ndraw = $Skirt";
         let decls = parse_local_persist_declarations(content);
         let d = PersistDescriptor {
             hash: "abc123".to_string(),
@@ -1070,8 +1095,65 @@ mod tests {
         };
         let out = apply_persist_bridge(content, &d, &decls);
         assert!(out.contains("; Persisted state is hosted by qaqm_state_abc123.ini"));
-        assert!(!out.contains("global persist $skirt"));
+        assert!(!out.contains("Persist $skirt"));
+        assert!(!out.contains("$SKIRT"));
+        assert!(!out.contains("$Skirt"));
         assert!(out.contains("$\\QAQM\\Persist\\Bridge_abc123\\skirt"));
+    }
+
+    #[test]
+    fn test_recent_cache_eviction_when_toggling() {
+        let dir = std::env::temp_dir().join(format!("qaqm-recent-evict-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mods = dir.join("CustomMods");
+        let a = mods.join("Char").join("DISABLED_A");
+        let b = mods.join("Char").join("DISABLED_B");
+        let c = mods.join("Char").join("C");
+        for (p, s) in [
+            (&a, "qaqm_state_aaaaaaaaaaaa.ini"),
+            (&b, "qaqm_state_bbbbbbbbbbbb.ini"),
+            (&c, "qaqm_state_cccccccccccc.ini"),
+        ] {
+            fs::create_dir_all(p).unwrap();
+            fs::write(p.join("mod.ini"), format!("; Persisted state is hosted by {s}\n")).unwrap();
+        }
+        write_active_include(
+            &dir,
+            &["qaqm_state_cccccccccccc.ini".to_string()],
+            &[
+                "qaqm_state_aaaaaaaaaaaa.ini".to_string(),
+                "qaqm_state_bbbbbbbbbbbb.ini".to_string(),
+            ],
+            2,
+        )
+        .unwrap();
+        // 启用 A 再停用，使 recent 顺序变为 [B, A]；同时验证 C 仍保留在 enabled，且缓存裁剪仍有效
+        fs::rename(&a, mods.join("Char").join("A")).unwrap();
+        on_mod_enabled_at(&dir, &mods, &mods.join("Char").join("A")).unwrap();
+        fs::rename(mods.join("Char").join("A"), &a).unwrap();
+        on_mod_disabled_at(&dir, &mods, &a).unwrap();
+        let active_txt = fs::read_to_string(bridge_dir(&dir).join(PERSIST_ACTIVE_INCLUDE_FILE)).unwrap();
+        assert!(active_txt.contains("qaqm_state_cccccccccccc.ini"));
+        assert!(active_txt.contains("qaqm_state_bbbbbbbbbbbb.ini"));
+        assert!(active_txt.contains("qaqm_state_aaaaaaaaaaaa.ini"));
+        // 模拟 cache_size = 1 时的裁剪
+        let enabled: Vec<String> = vec!["qaqm_state_cccccccccccc.ini".to_string()];
+        let recent = read_active_include_files(&dir)
+            .into_iter()
+            .filter(|f| !enabled.contains(f))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            recent,
+            vec![
+                "qaqm_state_bbbbbbbbbbbb.ini".to_string(),
+                "qaqm_state_aaaaaaaaaaaa.ini".to_string()
+            ]
+        );
+        write_active_include(&dir, &enabled, &recent, 1).unwrap();
+        let trimmed = fs::read_to_string(bridge_dir(&dir).join(PERSIST_ACTIVE_INCLUDE_FILE)).unwrap();
+        assert!(!trimmed.contains("qaqm_state_bbbbbbbbbbbb.ini"));
+        assert!(trimmed.contains("qaqm_state_aaaaaaaaaaaa.ini"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

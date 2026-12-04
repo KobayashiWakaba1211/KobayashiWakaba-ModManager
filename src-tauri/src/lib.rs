@@ -140,8 +140,26 @@ fn set_active_game(id: String) -> Result<(), String> {
         .unwrap_or_default();
     // 路径含 mods 时，检查固化角色文件夹：缺失则创建，已存在则保留
     characters::ensure_character_dirs(&id, &mods_path)?;
-    cfg.active_game_id = id;
-    save_config(&cfg)
+    cfg.active_game_id = id.clone();
+    save_config(&cfg)?;
+    sync_game_persist(&cfg, &id, &mods_path)
+}
+
+/// 若已开启 Persist Bridge，则在切换/配置常规游戏 Mods 目录时同步托管与挂载
+fn sync_game_persist(cfg: &AppConfig, game_id: &str, mods_path: &str) -> Result<(), String> {
+    if !cfg.persist_enabled || game_id == "neverness" || mods_path.trim().is_empty() {
+        return Ok(());
+    }
+    let mods_root = std::path::Path::new(mods_path);
+    if !mods_root.is_dir() {
+        return Ok(());
+    }
+    if let Some(root) = mods_root.parent() {
+        persist::migrate_all_mods_at(root, mods_root)?;
+        persist::ensure_includer_mounted(root)?;
+        persist::rebuild_active_includes_at(root, mods_root)?;
+    }
+    Ok(())
 }
 
 /// 添加一个游戏（指定 Mods 目录，自动推断 id/name）
@@ -236,8 +254,9 @@ fn set_mods_path(path: String) -> Result<(), String> {
     let id = game.id.clone();
     // 路径含 mods 时，按其固化角色名单补齐目录结构
     characters::ensure_character_dirs(&id, &path)?;
-    game.mods_path = path;
-    save_config(&cfg)
+    game.mods_path = path.clone();
+    save_config(&cfg)?;
+    sync_game_persist(&cfg, &id, &path)
 }
 
 #[tauri::command]
@@ -365,10 +384,14 @@ fn toggle_mod(character: String, mod_name: String, enabled: bool) -> Result<(), 
 }
 
 #[tauri::command]
-fn import(archive: String, character: String) -> Result<String, String> {
-    let cfg = load_config();
-    let path = active_game(&cfg).map(|g| g.mods_path.clone()).unwrap_or_default();
-    import_mod::import_mod(&path, &archive, &character)
+async fn import(archive: String, character: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config();
+        let path = active_game(&cfg).map(|g| g.mods_path.clone()).unwrap_or_default();
+        import_mod::import_mod(&path, &archive, &character)
+    })
+    .await
+    .map_err(|e| format!("导入任务失败: {e}"))?
 }
 
 #[tauri::command]
@@ -379,10 +402,14 @@ fn save_preset(name: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn apply_preset(name: String) -> Result<(), String> {
-    let cfg = load_config();
-    let path = active_game(&cfg).map(|g| g.mods_path.clone()).unwrap_or_default();
-    preset::apply_preset(&path, &name)
+async fn apply_preset(name: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config();
+        let path = active_game(&cfg).map(|g| g.mods_path.clone()).unwrap_or_default();
+        preset::apply_preset(&path, &name)
+    })
+    .await
+    .map_err(|e| format!("应用预设失败: {e}"))?
 }
 
 #[tauri::command]
@@ -549,6 +576,7 @@ fn set_game_mods_path(id: String, name: String, mods_path: String) -> Result<(),
     // 路径含 mods 时，按其固化角色名单补齐目录结构
     characters::ensure_character_dirs(&id, &mods_path)?;
     let mut cfg = load_config();
+    let saved_path = mods_path.clone();
     if let Some(g) = cfg.games.iter_mut().find(|g| g.id == id) {
         g.mods_path = mods_path;
     } else {
@@ -572,10 +600,15 @@ fn set_game_mods_path(id: String, name: String, mods_path: String) -> Result<(),
             launch_args: String::new(),
         });
         if cfg.active_game_id.is_empty() {
-            cfg.active_game_id = id;
+            cfg.active_game_id = id.clone();
         }
     }
-    save_config(&cfg)
+    let is_active = cfg.active_game_id == id;
+    save_config(&cfg)?;
+    if is_active {
+        sync_game_persist(&cfg, &id, &saved_path)?;
+    }
+    Ok(())
 }
 
 /// 设置自定义游戏的 GameBanana 市场绑定（gb_game_id / gb_category_id，0 = 解除绑定）
@@ -811,7 +844,7 @@ fn delete_mod(character: String, folder_name: String) -> Result<(), String> {
     if !dir.is_dir() {
         return Err(format!("目录不存在: {}", dir.display()));
     }
-    // 清理分区归属记录
+    // 清理分区归属、备注、置顶与市场来源记录
     let clean_name = folder_name
         .strip_prefix("DISABLED_")
         .unwrap_or(&folder_name)
@@ -820,7 +853,13 @@ fn delete_mod(character: String, folder_name: String) -> Result<(), String> {
     {
         let mut cfg2 = load_config();
         if let Some(game) = active_game_mut(&mut cfg2) {
-            if game.mod_sections.remove(&key).is_some() {
+            let mut changed = game.mod_sections.remove(&key).is_some();
+            changed |= game.mod_notes.remove(&key).is_some();
+            changed |= game.market_sources.remove(&key).is_some();
+            let before_pinned = game.pinned_mods.len();
+            game.pinned_mods.retain(|p| p != &key);
+            changed |= game.pinned_mods.len() != before_pinned;
+            if changed {
                 let _ = save_config(&cfg2);
             }
         }
@@ -857,11 +896,11 @@ static EXITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 static WINDOW_W: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static WINDOW_H: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// 把内存里暂存的窗口尺寸写回配置（宽高为 0 表示未记录，跳过）
+/// 把内存里暂存的窗口尺寸写回配置（宽高过小或未记录则跳过）
 fn save_window_size() {
     let w = WINDOW_W.load(std::sync::atomic::Ordering::Relaxed);
     let h = WINDOW_H.load(std::sync::atomic::Ordering::Relaxed);
-    if w < 200 || h < 200 {
+    if w < 400 || h < 300 {
         return; // 忽略过小/未记录的值，避免把最小化或异常尺寸写进去
     }
     let mut cfg = load_config();
@@ -924,14 +963,18 @@ fn is_elevated() -> bool {
 
 /// 分析拖入的压缩包（不导入，仅预览）
 #[tauri::command]
-fn analyze_imports(paths: Vec<String>) -> Result<Vec<import_mod::ImportCandidate>, String> {
-    let cfg = load_config();
-    let path = active_game(&cfg).map(|g| g.mods_path.clone()).unwrap_or_default();
-    if path.is_empty() {
-        return Err("尚未配置 Mods 目录".into());
-    }
-    let game_id = active_game(&cfg).map(|game| game.id.as_str()).unwrap_or("");
-    Ok(import_mod::analyze_imports(&path, &paths, game_id))
+async fn analyze_imports(paths: Vec<String>) -> Result<Vec<import_mod::ImportCandidate>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config();
+        let path = active_game(&cfg).map(|g| g.mods_path.clone()).unwrap_or_default();
+        if path.is_empty() {
+            return Err("尚未配置 Mods 目录".into());
+        }
+        let game_id = active_game(&cfg).map(|game| game.id.as_str()).unwrap_or("");
+        Ok(import_mod::analyze_imports(&path, &paths, game_id))
+    })
+    .await
+    .map_err(|e| format!("识别导入项失败: {e}"))?
 }
 
 /// 批量导入项
@@ -944,83 +987,99 @@ struct BatchImportItem {
 
 /// 批量导入
 #[tauri::command]
-fn batch_import(items: Vec<BatchImportItem>) -> Result<Vec<String>, String> {
-    let cfg = load_config();
-    let path = active_game(&cfg).map(|g| g.mods_path.clone()).unwrap_or_default();
-    if path.is_empty() {
-        return Err("尚未配置 Mods 目录".into());
-    }
-    let mut done = Vec::new();
-    let mut errors = Vec::new();
-    for it in items {
-        if it.character.trim().is_empty() {
-            errors.push(format!("{}: 未选择角色", it.name));
-            continue;
+async fn batch_import(items: Vec<BatchImportItem>) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config();
+        let path = active_game(&cfg).map(|g| g.mods_path.clone()).unwrap_or_default();
+        if path.is_empty() {
+            return Err("尚未配置 Mods 目录".into());
         }
-        match import_mod::import_mod_named(&path, &it.path, &it.character, &it.name) {
-            Ok(n) => done.push(n),
-            Err(e) => errors.push(format!("{}: {e}", it.name)),
+        let mut done = Vec::new();
+        let mut errors = Vec::new();
+        for it in items {
+            if it.character.trim().is_empty() {
+                errors.push(format!("{}: 未选择角色", it.name));
+                continue;
+            }
+            match import_mod::import_mod_named(&path, &it.path, &it.character, &it.name) {
+                Ok(n) => done.push(n),
+                Err(e) => errors.push(format!("{}: {e}", it.name)),
+            }
         }
-    }
-    if !errors.is_empty() && done.is_empty() {
-        return Err(errors.join("\n"));
-    }
-    if !errors.is_empty() {
-        // 部分成功：把错误附在结果里返回（前端只显示成功数）
-        eprintln!("批量导入部分失败:\n{}", errors.join("\n"));
-    }
-    Ok(done)
+        if !errors.is_empty() && done.is_empty() {
+            return Err(errors.join("\n"));
+        }
+        if !errors.is_empty() {
+            // 部分成功：把错误附在结果里返回（前端只显示成功数）
+            eprintln!("批量导入部分失败:\n{}", errors.join("\n"));
+        }
+        Ok(done)
+    })
+    .await
+    .map_err(|e| format!("批量导入失败: {e}"))?
 }
 
 // ===== 整合包导入（Mods/角色/具体Mod 结构） =====
 
 /// 分析整合包：支持文件夹与 zip/7z/rar；返回角色/Mod 清单与冲突预检
 #[tauri::command]
-fn modpack_analyze(source: String) -> Result<modpack::ModpackInfo, String> {
-    let cfg = load_config();
-    let path = active_game(&cfg)
-        .map(|g| g.mods_path.clone())
-        .unwrap_or_default();
-    if path.is_empty() {
-        return Err("尚未配置 Mods 目录".into());
-    }
-    modpack::analyze(&path, &source)
+async fn modpack_analyze(source: String) -> Result<modpack::ModpackInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config();
+        let path = active_game(&cfg)
+            .map(|g| g.mods_path.clone())
+            .unwrap_or_default();
+        if path.is_empty() {
+            return Err("尚未配置 Mods 目录".into());
+        }
+        modpack::analyze(&path, &source)
+    })
+    .await
+    .map_err(|e| format!("分析整合包失败: {e}"))?
 }
 
 /// 执行整合包导入（mods_root/temp_dir 来自 modpack_analyze 的结果）
 #[tauri::command]
-fn modpack_import(
+async fn modpack_import(
     app: tauri::AppHandle,
     mods_root: String,
     temp_dir: Option<String>,
     overwrite: bool,
 ) -> Result<modpack::ModpackResult, String> {
-    let cfg = load_config();
-    let path = active_game(&cfg)
-        .map(|g| g.mods_path.clone())
-        .unwrap_or_default();
-    if path.is_empty() {
-        return Err("尚未配置 Mods 目录".into());
-    }
-    modpack::import(&app, &path, &mods_root, temp_dir, overwrite)
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config();
+        let path = active_game(&cfg)
+            .map(|g| g.mods_path.clone())
+            .unwrap_or_default();
+        if path.is_empty() {
+            return Err("尚未配置 Mods 目录".into());
+        }
+        modpack::import(&app, &path, &mods_root, temp_dir, overwrite)
+    })
+    .await
+    .map_err(|e| format!("导入整合包失败: {e}"))?
 }
 
 /// 切换识别层级：按指定目录重新构建清单（候选层级之间来回切）
 #[tauri::command]
-fn modpack_inspect(
+async fn modpack_inspect(
     mods_root: String,
     temp_dir: Option<String>,
     source: Option<String>,
 ) -> Result<modpack::ModpackInfo, String> {
-    let cfg = load_config();
-    let path = active_game(&cfg)
-        .map(|g| g.mods_path.clone())
-        .unwrap_or_default();
-    if path.is_empty() {
-        return Err("尚未配置 Mods 目录".into());
-    }
-    let src = source.unwrap_or_else(|| mods_root.clone());
-    modpack::inspect(&path, &mods_root, temp_dir, &src)
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config();
+        let path = active_game(&cfg)
+            .map(|g| g.mods_path.clone())
+            .unwrap_or_default();
+        if path.is_empty() {
+            return Err("尚未配置 Mods 目录".into());
+        }
+        let src = source.unwrap_or_else(|| mods_root.clone());
+        modpack::inspect(&path, &mods_root, temp_dir, &src)
+    })
+    .await
+    .map_err(|e| format!("切换整合包层级失败: {e}"))?
 }
 
 /// 清理整合包解压出来的临时目录（用户取消时调用）
@@ -1135,7 +1194,31 @@ fn rename_character(old_name: String, new_name: String) -> Result<String, String
 
     // 更新配置里的引用
     let game = active_game_mut(&mut cfg).ok_or("未配置游戏")?;
-    // 1. 预设里的 rel_path： "旧角色/Mod名" → "新角色/Mod名"
+    migrate_character_metadata(game, &old_name, &new_name);
+    save_config(&cfg)?;
+
+    Ok(new_name)
+}
+
+fn remap_prefixed_map<V>(
+    map: &mut std::collections::HashMap<String, V>,
+    old_prefix: &str,
+    new_prefix: &str,
+) {
+    let moved: Vec<(String, V)> = map
+        .keys()
+        .filter(|k| k.starts_with(old_prefix))
+        .cloned()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .filter_map(|k| map.remove(&k).map(|v| (k, v)))
+        .collect();
+    for (k, v) in moved {
+        map.insert(format!("{new_prefix}{}", &k[old_prefix.len()..]), v);
+    }
+}
+
+fn migrate_character_metadata(game: &mut Game, old_name: &str, new_name: &str) {
     let old_prefix = format!("{old_name}/");
     let new_prefix = format!("{new_name}/");
     for p in game.presets.iter_mut() {
@@ -1145,31 +1228,48 @@ fn rename_character(old_name: String, new_name: String) -> Result<String, String
             }
         }
     }
-    // 2. mod 分区归属的 key
-    let mut new_map = std::collections::HashMap::new();
-    for (k, v) in game.mod_sections.iter() {
-        if k.starts_with(&old_prefix) {
-            new_map.insert(format!("{new_prefix}{}", &k[old_prefix.len()..]), v.clone());
-        } else {
-            new_map.insert(k.clone(), v.clone());
+    remap_prefixed_map(&mut game.mod_sections, &old_prefix, &new_prefix);
+    remap_prefixed_map(&mut game.mod_notes, &old_prefix, &new_prefix);
+    remap_prefixed_map(&mut game.market_sources, &old_prefix, &new_prefix);
+    for m in game.pinned_mods.iter_mut() {
+        if m.starts_with(&old_prefix) {
+            *m = format!("{new_prefix}{}", &m[old_prefix.len()..]);
         }
     }
-    game.mod_sections = new_map;
-    // 3. 自定义分区的所属角色
     for s in game.sections.iter_mut() {
         if s.character == old_name {
-            s.character = new_name.clone();
+            s.character = new_name.to_string();
         }
     }
-    // 4. 角色自定义顺序里的角色名
     for c in game.character_order.iter_mut() {
         if *c == old_name {
-            *c = new_name.clone();
+            *c = new_name.to_string();
         }
     }
-    save_config(&cfg)?;
+}
 
-    Ok(new_name)
+fn migrate_mod_metadata(game: &mut Game, old_key: &str, new_key: &str) {
+    if let Some(v) = game.market_sources.remove(old_key) {
+        game.market_sources.insert(new_key.to_string(), v);
+    }
+    if let Some(v) = game.mod_sections.remove(old_key) {
+        game.mod_sections.insert(new_key.to_string(), v);
+    }
+    if let Some(v) = game.mod_notes.remove(old_key) {
+        game.mod_notes.insert(new_key.to_string(), v);
+    }
+    for p in game.pinned_mods.iter_mut() {
+        if p == old_key {
+            *p = new_key.to_string();
+        }
+    }
+    for preset in game.presets.iter_mut() {
+        for m in preset.enabled_mods.iter_mut() {
+            if m == old_key {
+                *m = new_key.to_string();
+            }
+        }
+    }
 }
 
 /// 获取 Mod 归属分区映射（key = "角色/Mod名"，value = 分区 id）
@@ -1287,6 +1387,14 @@ fn toggle_mod_pin(character: String, mod_name: String) -> Result<bool, String> {
     Ok(pinned)
 }
 
+fn renamed_mod_folder(folder_name: &str, new_name: &str) -> String {
+    if folder_name.starts_with("DISABLED_") {
+        format!("DISABLED_{new_name}")
+    } else {
+        new_name.to_string()
+    }
+}
+
 #[tauri::command]
 fn rename_mod(character: String, old_name: String, new_name: String) -> Result<String, String> {
     let new_name = new_name.trim().to_string();
@@ -1306,19 +1414,16 @@ fn rename_mod(character: String, old_name: String, new_name: String) -> Result<S
         return Err("尚未配置 Mods 目录".into());
     }
     let old_dir = resolve_mod_dir(&path, &character, &old_name)?;
-    // 保留 DISABLED_ 前缀
+    // 保留 DISABLED_ 前缀（用真实磁盘文件夹名判断，避免 strip_prefix(&old_name) 误把前缀清掉）
     let folder_name = old_dir
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| old_name.clone());
-    let prefix = folder_name
-        .strip_prefix(&old_name)
-        .unwrap_or("")
-        .to_string(); // "DISABLED_" 或 ""
-    let new_folder = format!("{prefix}{new_name}");
-    let new_dir = old_dir.parent().unwrap().join(&new_folder);
-    if new_dir.exists() {
-        return Err(format!("目标 Mod 已存在: {new_folder}"));
+    let new_folder = renamed_mod_folder(&folder_name, &new_name);
+    let parent_dir = old_dir.parent().unwrap();
+    let new_dir = parent_dir.join(&new_folder);
+    if new_dir.exists() || parent_dir.join(alternate_mod_name(&new_folder)).exists() {
+        return Err(format!("目标 Mod 已存在: {new_name}"));
     }
 
     std::fs::rename(&old_dir, &new_dir).map_err(|e| format!("重命名文件夹失败: {e}"))?;
@@ -1328,26 +1433,7 @@ fn rename_mod(character: String, old_name: String, new_name: String) -> Result<S
     let game = active_game_mut(&mut cfg).ok_or("未配置游戏")?;
     let old_key = format!("{character}/{old_name}");
     let new_key = format!("{character}/{new_name}");
-    // 1. 预设
-    for p in game.presets.iter_mut() {
-        for m in p.enabled_mods.iter_mut() {
-            if m == &old_key {
-                *m = new_key.clone();
-            }
-        }
-    }
-    // 2. 分区归属
-    if let Some(v) = game.mod_sections.remove(&old_key) {
-        game.mod_sections.insert(new_key.clone(), v);
-    }
-    // 3. 备注
-    if let Some(v) = game.mod_notes.remove(&old_key) {
-        game.mod_notes.insert(new_key.clone(), v);
-    }
-    // 4. 置顶
-    if let Some(pos) = game.pinned_mods.iter().position(|p| p == &old_key) {
-        game.pinned_mods[pos] = new_key.clone();
-    }
+    migrate_mod_metadata(game, &old_key, &new_key);
     save_config(&cfg)?;
 
     Ok(new_name)
@@ -1546,27 +1632,7 @@ fn move_mod(
     let old_key = format!("{from_character}/{clean}");
     let new_key = format!("{to_character}/{clean}");
     if let Some(game) = active_game_mut(&mut cfg) {
-        if let Some(v) = game.market_sources.remove(&old_key) {
-            game.market_sources.insert(new_key.clone(), v);
-        }
-        if let Some(v) = game.mod_sections.remove(&old_key) {
-            game.mod_sections.insert(new_key.clone(), v);
-        }
-        if let Some(v) = game.mod_notes.remove(&old_key) {
-            game.mod_notes.insert(new_key.clone(), v);
-        }
-        for p in game.pinned_mods.iter_mut() {
-            if *p == old_key {
-                *p = new_key.clone();
-            }
-        }
-        for preset in game.presets.iter_mut() {
-            for m in preset.enabled_mods.iter_mut() {
-                if *m == old_key {
-                    *m = new_key.clone();
-                }
-            }
-        }
+        migrate_mod_metadata(game, &old_key, &new_key);
         let _ = save_config(&cfg);
     }
     Ok(new_key)
@@ -1647,15 +1713,16 @@ fn set_persist_enabled(enabled: bool) -> Result<(), String> {
     // 对当前激活游戏执行迁移/还原
     if let Some(game) = active_game(&cfg) {
         let mods_path = game.mods_path.clone();
-        if let Some(root) = std::path::Path::new(&mods_path).parent() {
+        let mods_root = std::path::Path::new(&mods_path);
+        if let Some(root) = mods_root.parent() {
             if enabled {
                 // 启用：迁移当前所有启用的 mod + 挂载 includer
-                persist::migrate_all_mods(root)?;
+                persist::migrate_all_mods_at(root, mods_root)?;
                 persist::ensure_includer_mounted(root)?;
-                persist::rebuild_active_includes(root)?;
+                persist::rebuild_active_includes_at(root, mods_root)?;
             } else {
                 // 禁用：还原所有 .qaqm-persistbak，清空缓存，并从 d3dx_user.ini / d3dx.ini 卸载挂载
-                persist::restore_all_mods(root)?;
+                persist::restore_all_mods_at(root, mods_root)?;
                 persist::clear_cache(root)?;
                 persist::unmount_includer(root)?;
             }
@@ -1687,8 +1754,9 @@ fn set_persist_cache_size(size: usize) -> Result<usize, String> {
     if cfg.persist_enabled {
         if let Some(game) = active_game(&cfg) {
             let path = game.mods_path.clone();
-            if let Some(root) = std::path::Path::new(&path).parent() {
-                let _ = persist::rebuild_active_includes(root);
+            let mods_root = std::path::Path::new(&path);
+            if let Some(root) = mods_root.parent() {
+                let _ = persist::rebuild_active_includes_at(root, mods_root);
             }
         }
     }
@@ -1708,13 +1776,15 @@ fn get_mod_persist_state(character: String, mod_name: String) -> Result<Vec<(Str
     persist::read_mod_persist_values(mods_root, &mod_dir)
 }
 
+const MAIN_WINDOW_TITLE: &str = "小林若葉Manager";
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // 单实例：重复启动时在创建窗口前拦下，弹系统提示并退出。
     // 必须放在 Builder 之前 —— 一旦创建第二个 WebView2，就会共用数据目录，
     // 导致已有实例的输入框全部失效。
     if instance::init() {
-        instance::warn_duplicate_and_exit("endfield-mod-manager");
+        instance::warn_duplicate_and_exit(MAIN_WINDOW_TITLE);
     }
 
     tauri::Builder::default()
@@ -1744,23 +1814,28 @@ pub fn run() {
                     save_window_size();
                 }
             }
-            // 拖动调整窗口大小时，把最新尺寸暂存到内存（不频繁写盘）
+            // 拖动调整窗口大小时，把最新物理尺寸暂存到内存（最小化时忽略）
             if let tauri::WindowEvent::Resized(size) = event {
-                WINDOW_W.store(size.width.max(1), std::sync::atomic::Ordering::Relaxed);
-                WINDOW_H.store(size.height.max(1), std::sync::atomic::Ordering::Relaxed);
+                if !window.is_minimized().unwrap_or(false) && size.width >= 400 && size.height >= 300 {
+                    WINDOW_W.store(size.width, std::sync::atomic::Ordering::Relaxed);
+                    WINDOW_H.store(size.height, std::sync::atomic::Ordering::Relaxed);
+                }
             }
         })
         .setup(|app| {
-            // 恢复上次关闭时的窗口大小，并按配置注册悬浮窗全局热键
+            // 恢复上次关闭时的窗口物理尺寸（首次启动使用默认逻辑尺寸并居中），并按配置注册悬浮窗全局热键
             use tauri::Manager;
             let cfg = load_config();
             overlay::init_hotkey(app.handle().clone(), &cfg.overlay_hotkey);
-            if cfg.window_width >= 200 && cfg.window_height >= 200 {
-                if let Some(w) = app.get_webview_window("main") {
-                    let _ = w.set_size(tauri::LogicalSize::new(
+            if let Some(w) = app.get_webview_window("main") {
+                if cfg.window_width >= 400 && cfg.window_height >= 300 {
+                    let _ = w.set_size(tauri::PhysicalSize::new(
                         cfg.window_width,
                         cfg.window_height,
                     ));
+                } else {
+                    let _ = w.set_size(tauri::LogicalSize::new(1440.0, 900.0));
+                    let _ = w.center();
                 }
             }
             Ok(())
@@ -1891,4 +1966,60 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod rename_tests {
+    use super::*;
+
+    #[test]
+    fn disabled_mod_keeps_prefix_on_rename() {
+        assert_eq!(renamed_mod_folder("DISABLED_OldMod", "NewMod"), "DISABLED_NewMod");
+        assert_eq!(renamed_mod_folder("OldMod", "NewMod"), "NewMod");
+    }
+
+    #[test]
+    fn rename_migrates_all_mod_and_character_metadata() {
+        let mut game = builtin_game("endfield", "明日方舟终末地");
+        game.presets.push(config::Preset {
+            name: "P".into(),
+            enabled_mods: vec!["余烬/ModA".into(), "其他/ModB".into()],
+            created_at: "0".into(),
+        });
+        game.mod_sections.insert("余烬/ModA".into(), "sec1".into());
+        game.mod_notes.insert("余烬/ModA".into(), "note1".into());
+        game.pinned_mods.push("余烬/ModA".into());
+        game.market_sources.insert(
+            "余烬/ModA".into(),
+            config::MarketSourceRecord {
+                gb_mod_id: 42,
+                page_url: "https://example.com".into(),
+                installed_at: 100,
+            },
+        );
+        game.sections.push(config::CharacterSection {
+            id: "sec1".into(),
+            character: "余烬".into(),
+            name: "泳装".into(),
+            created_at: "0".into(),
+        });
+        game.character_order.push("余烬".into());
+
+        migrate_mod_metadata(&mut game, "余烬/ModA", "余烬/ModX");
+        assert_eq!(game.presets[0].enabled_mods, vec!["余烬/ModX", "其他/ModB"]);
+        assert_eq!(game.mod_sections.get("余烬/ModX").map(String::as_str), Some("sec1"));
+        assert_eq!(game.mod_notes.get("余烬/ModX").map(String::as_str), Some("note1"));
+        assert_eq!(game.pinned_mods, vec!["余烬/ModX"]);
+        assert_eq!(game.market_sources.get("余烬/ModX").map(|s| s.gb_mod_id), Some(42));
+        assert!(!game.market_sources.contains_key("余烬/ModA"));
+
+        migrate_character_metadata(&mut game, "余烬", "Ember");
+        assert_eq!(game.presets[0].enabled_mods, vec!["Ember/ModX", "其他/ModB"]);
+        assert_eq!(game.mod_sections.get("Ember/ModX").map(String::as_str), Some("sec1"));
+        assert_eq!(game.mod_notes.get("Ember/ModX").map(String::as_str), Some("note1"));
+        assert_eq!(game.pinned_mods, vec!["Ember/ModX"]);
+        assert_eq!(game.market_sources.get("Ember/ModX").map(|s| s.gb_mod_id), Some(42));
+        assert_eq!(game.sections[0].character, "Ember");
+        assert_eq!(game.character_order, vec!["Ember"]);
+    }
 }

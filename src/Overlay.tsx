@@ -105,6 +105,18 @@ export default function Overlay() {
   async function load(version: number) {
     // 游戏切换在主界面完成，悬浮窗只读取当前激活的游戏
     const active = await invoke<string>("get_active_game_id");
+    if (active === "neverness") {
+      if (!mounted.current || token.current !== version || document.visibilityState !== "visible") {
+        dirty.current = true;
+        return false;
+      }
+      setGameId(active);
+      setPath("");
+      setGroups([]);
+      setPinned([]);
+      setCharacter("");
+      return true;
+    }
     const [modsPath, single, pinnedList] = await Promise.all([
       invoke<string>("get_mods_path"),
       invoke<boolean>("get_single_mode"),
@@ -281,11 +293,12 @@ export default function Overlay() {
   const group = groups.find((item) => item.name === character);
   const sortedMods: Mod[] = (() => {
     const mods = group ? [...group.mods] : [];
+    const pinRank = (m: Mod) => (pinned.includes(m.rel_path) ? 0 : 1);
     switch (sortKey) {
-      case "name": mods.sort((a, b) => a.name.localeCompare(b.name, "zh")); break;
-      case "enabled": mods.sort((a, b) => Number(b.enabled) - Number(a.enabled) || a.name.localeCompare(b.name, "zh")); break;
-      case "time": mods.sort((a, b) => b.modified - a.modified); break;
-      case "custom": break; // 扫描顺序
+      case "name": mods.sort((a, b) => pinRank(a) - pinRank(b) || a.name.localeCompare(b.name, "zh")); break;
+      case "enabled": mods.sort((a, b) => pinRank(a) - pinRank(b) || Number(b.enabled) - Number(a.enabled) || a.name.localeCompare(b.name, "zh")); break;
+      case "time": mods.sort((a, b) => pinRank(a) - pinRank(b) || b.modified - a.modified); break;
+      case "custom": mods.sort((a, b) => pinRank(a) - pinRank(b)); break; // 置顶优先，其余保持扫描顺序
     }
     return mods;
   })();
@@ -344,7 +357,7 @@ export default function Overlay() {
           <span className="overlay-scale">{Math.round(scale * 100)}%</span>
           <button className="overlay-tbtn" onClick={() => changeScale(SCALE_STEP)} disabled={scale >= SCALE_MAX} title="放大界面">A+</button>
           <button className={`overlay-tbtn ${winPinned ? "active" : ""}`} onClick={toggleWindowPin} title="窗口置顶开关">📌</button>
-          <button className="overlay-tbtn close" onClick={() => invoke("hide_overlay").catch((e) => setError(String(e)))} title="关闭（Alt+F 可再次呼出）">×</button>
+          <button className="overlay-tbtn close" onClick={() => invoke("hide_overlay").catch((e) => setError(String(e)))} title={`关闭（${hotkey} 可再次呼出）`}>×</button>
         </div>
       </header>
 
@@ -443,7 +456,7 @@ export default function Overlay() {
             );
           })}
           {group && !sortedMods.length && <div className="overlay-empty">该角色暂无 Mod</div>}
-          {!group && <div className="overlay-empty">{busy ? "正在加载…" : path ? "暂无角色" : "请先在主界面配置 Mods 目录"}</div>}
+          {!group && <div className="overlay-empty">{busy ? "正在加载…" : gameId === "neverness" ? "《异环》暂不支持悬浮窗，请返回主界面管理" : path ? "暂无角色" : "请先在主界面配置 Mods 目录"}</div>}
         </div>
       ) : (
         <div className="overlay-list" ref={listRef}>
@@ -464,7 +477,7 @@ export default function Overlay() {
             </div>
           ))}
           {group && !sortedMods.length && <div className="overlay-empty">该角色暂无 Mod</div>}
-          {!group && <div className="overlay-empty">{busy ? "正在加载…" : path ? "暂无角色" : "请先在主界面配置 Mods 目录"}</div>}
+          {!group && <div className="overlay-empty">{busy ? "正在加载…" : gameId === "neverness" ? "《异环》暂不支持悬浮窗，请返回主界面管理" : path ? "暂无角色" : "请先在主界面配置 Mods 目录"}</div>}
         </div>
       )}
 

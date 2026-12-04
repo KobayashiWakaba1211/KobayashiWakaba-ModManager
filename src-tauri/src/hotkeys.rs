@@ -286,32 +286,37 @@ pub fn set_mod_hotkey(
     collect_ini_files(mod_dir, &mut files);
     for f in files {
         let Ok(content) = fs::read_to_string(&f) else { continue };
-        let lines: Vec<&str> = content.split("\r\n").collect();
+        let line_sep = if content.contains("\r\n") { "\r\n" } else { "\n" };
+        let normalized = content.replace("\r\n", "\n");
+        let lines: Vec<&str> = normalized.split('\n').collect();
         let mut new_lines: Vec<String> = Vec::with_capacity(lines.len());
         let mut in_target = false;
         let mut key_updated = false;
         let mut updated = false;
         for line in &lines {
             let t = line.trim();
-            let is_section = t.starts_with('[') && t.ends_with(']')
-                && {
-                    let inner = &t[1..t.len() - 1];
-                    inner.len() > 3
-                        && inner[..3].eq_ignore_ascii_case("Key")
-                        && &inner[3..] == section
-                };
-            if is_section {
-                // 进入新段：若上一目标段还没写过 key，补一行
+            if t.starts_with('[') && t.ends_with(']') {
+                // 离开上一个目标段前，若尚未写过 key，则补一行
                 if in_target && !key_updated {
                     new_lines.push(format!("key = {new_key}"));
                     key_updated = true;
                     updated = true;
                 }
-                in_target = true;
+                let inner = &t[1..t.len() - 1];
+                let is_target_section = inner.len() > 3
+                    && inner[..3].eq_ignore_ascii_case("Key")
+                    && &inner[3..] == section;
+                in_target = is_target_section;
+                if is_target_section {
+                    key_updated = false;
+                }
                 new_lines.push(line.to_string());
                 continue;
             }
-            if in_target && t.to_lowercase().starts_with("key") && t.contains('=') {
+            let is_key_line = !t.starts_with(';')
+                && t.find('=')
+                    .is_some_and(|eq| t[..eq].trim().eq_ignore_ascii_case("key"));
+            if in_target && is_key_line {
                 // 第一处替换，其余的 key 行丢弃（合并成一行）
                 if !key_updated {
                     new_lines.push(format!("key = {new_key}"));
@@ -327,7 +332,7 @@ pub fn set_mod_hotkey(
             updated = true;
         }
         if updated {
-            let out = new_lines.join("\r\n");
+            let out = new_lines.join(line_sep);
             fs::write(&f, out).map_err(|e| format!("写入失败 {}: {e}", f.display()))?;
             return Ok(());
         }
@@ -377,6 +382,16 @@ mod tests {
 
         // 段不存在
         assert!(set_mod_hotkey(&mod_dir, "Nope", "F5").is_err());
+
+        // LF 换行 + 多段时不能破坏后续段的 key 和 key_* 字段
+        let multi = "[KeyMenu]\nkey = K\nkey = L\n\n[KeyOther]\nkey = P\nkeyboard = 1\n\n[TextureOverrideBody]\nkey_var = 2\n";
+        fs::write(mod_dir.join("mod.ini"), multi).unwrap();
+        set_mod_hotkey(&mod_dir, "Menu", "F6").unwrap();
+        let after_multi = fs::read_to_string(mod_dir.join("mod.ini")).unwrap();
+        assert!(!after_multi.contains("\r\n"));
+        assert!(after_multi.contains("[KeyMenu]\nkey = F6\n"));
+        assert!(after_multi.contains("[KeyOther]\nkey = P\nkeyboard = 1\n"));
+        assert!(after_multi.contains("[TextureOverrideBody]\nkey_var = 2\n"));
 
         fs::remove_dir_all(&tmp).ok();
     }
