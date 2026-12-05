@@ -145,9 +145,15 @@ fn set_active_game(id: String) -> Result<(), String> {
     sync_game_persist(&cfg, &id, &mods_path)
 }
 
+/// Persist Bridge 暂不支持的游戏：异环走独立的 PAK 管理流程；
+/// 崩坏：星穹铁道实测开启后 Mod 渲染异常，暂不兼容。
+fn persist_unsupported_game(id: &str) -> bool {
+    id == "neverness" || id == "starrail"
+}
+
 /// 若已开启 Persist Bridge，则在切换/配置常规游戏 Mods 目录时同步托管与挂载
 fn sync_game_persist(cfg: &AppConfig, game_id: &str, mods_path: &str) -> Result<(), String> {
-    if !cfg.persist_enabled || game_id == "neverness" || mods_path.trim().is_empty() {
+    if !cfg.persist_enabled || persist_unsupported_game(game_id) || mods_path.trim().is_empty() {
         return Ok(());
     }
     let mods_root = std::path::Path::new(mods_path);
@@ -1707,6 +1713,14 @@ struct PersistStatus {
 #[tauri::command]
 fn set_persist_enabled(enabled: bool) -> Result<(), String> {
     let mut cfg = load_config();
+    // 崩铁实测开启后 Mod 渲染异常，禁止在崩铁下启用（关闭放行，便于清理残留）
+    if enabled {
+        if let Some(game) = active_game(&cfg) {
+            if game.id == "starrail" {
+                return Err("Persist Bridge 与《崩坏：星穹铁道》暂不兼容".into());
+            }
+        }
+    }
     cfg.persist_enabled = enabled;
     save_config(&cfg)?;
 

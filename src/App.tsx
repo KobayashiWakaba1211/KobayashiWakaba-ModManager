@@ -987,6 +987,11 @@ function App() {
   async function handleTogglePersist() {
     setError("");
     setMsg("");
+    // 崩铁实测开启 Persist 后 Mod 渲染异常，禁止启用（关闭放行，便于清理残留）
+    if (!persistEnabled && activeGameId === "starrail") {
+      setError("Persist Bridge 与《崩坏：星穹铁道》暂不兼容，已停用该功能");
+      return;
+    }
     try {
       const next = !persistEnabled;
       await invoke("set_persist_enabled", { enabled: next });
@@ -5574,7 +5579,7 @@ function AboutView() {
   const AUTHOR_URL = "https://github.com/KobayashiWakaba1211";
   // 版本号从运行时读取（tauri.conf.json 的 version），避免手动同步遗漏；
   // 读取失败时回退到打包时的常量（tauri build 会注入 TAURI_ENV_* ？不可靠，故再留一份手写兜底）
-  const FALLBACK_VERSION = "0.4.0";
+  const FALLBACK_VERSION = "0.4.1";
   const [appVersion, setAppVersion] = useState(FALLBACK_VERSION);
 
   // 完整许可清单：悬浮预览 + 点击打开 txt
@@ -6307,6 +6312,11 @@ function SettingsView({
               <span className="slider" />
             </label>
           </div>
+        {activeGameId === "starrail" && (
+          <p className="persist-desc" role="alert">
+            Persist Bridge 与《崩坏：星穹铁道》暂不兼容（开启会导致 Mod 渲染异常），已在当前游戏停用。
+          </p>
+        )}
         <p className="persist-desc">
           开启后，管理器接管 mod 的 global persist 变量，使 mod 切走再切回后，部件切换状态（如裙子、上衣、饰品）不丢失。
           <br />开启或关闭后需重启游戏才生效。
