@@ -15,10 +15,6 @@ pub struct AppConfig {
     pub games: Vec<Game>,
     /// 当前激活的游戏 id
     pub active_game_id: String,
-    /// Persist Bridge 是否启用
-    pub persist_enabled: bool,
-    /// Persist Bridge 缓存：最近保留的 mod 数量
-    pub persist_cache_size: usize,
     /// 被用户隐藏的内置游戏 id（不想玩的游戏从列表里隐藏，可恢复）
     #[serde(default)]
     pub hidden_games: Vec<String>,
@@ -66,8 +62,6 @@ impl Default for AppConfig {
         Self {
             games: Vec::new(),
             active_game_id: String::new(),
-            persist_enabled: false,
-            persist_cache_size: 30,
             hidden_games: Vec::new(),
             single_mode: false,
             card_size: 158,

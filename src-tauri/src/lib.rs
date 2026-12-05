@@ -10,7 +10,6 @@ mod market;
 mod modpack;
 mod overlay;
 mod pak;
-mod persist;
 mod preset;
 mod scan;
 mod toggle;
@@ -141,31 +140,7 @@ fn set_active_game(id: String) -> Result<(), String> {
     // 路径含 mods 时，检查固化角色文件夹：缺失则创建，已存在则保留
     characters::ensure_character_dirs(&id, &mods_path)?;
     cfg.active_game_id = id.clone();
-    save_config(&cfg)?;
-    sync_game_persist(&cfg, &id, &mods_path)
-}
-
-/// Persist Bridge 暂不支持的游戏：异环走独立的 PAK 管理流程；
-/// 崩坏：星穹铁道实测开启后 Mod 渲染异常，暂不兼容。
-fn persist_unsupported_game(id: &str) -> bool {
-    id == "neverness" || id == "starrail"
-}
-
-/// 若已开启 Persist Bridge，则在切换/配置常规游戏 Mods 目录时同步托管与挂载
-fn sync_game_persist(cfg: &AppConfig, game_id: &str, mods_path: &str) -> Result<(), String> {
-    if !cfg.persist_enabled || persist_unsupported_game(game_id) || mods_path.trim().is_empty() {
-        return Ok(());
-    }
-    let mods_root = std::path::Path::new(mods_path);
-    if !mods_root.is_dir() {
-        return Ok(());
-    }
-    if let Some(root) = mods_root.parent() {
-        persist::migrate_all_mods_at(root, mods_root)?;
-        persist::ensure_includer_mounted(root)?;
-        persist::rebuild_active_includes_at(root, mods_root)?;
-    }
-    Ok(())
+    save_config(&cfg)
 }
 
 /// 添加一个游戏（指定 Mods 目录，自动推断 id/name）
@@ -261,8 +236,7 @@ fn set_mods_path(path: String) -> Result<(), String> {
     // 路径含 mods 时，按其固化角色名单补齐目录结构
     characters::ensure_character_dirs(&id, &path)?;
     game.mods_path = path.clone();
-    save_config(&cfg)?;
-    sync_game_persist(&cfg, &id, &path)
+    save_config(&cfg)
 }
 
 #[tauri::command]
@@ -582,7 +556,6 @@ fn set_game_mods_path(id: String, name: String, mods_path: String) -> Result<(),
     // 路径含 mods 时，按其固化角色名单补齐目录结构
     characters::ensure_character_dirs(&id, &mods_path)?;
     let mut cfg = load_config();
-    let saved_path = mods_path.clone();
     if let Some(g) = cfg.games.iter_mut().find(|g| g.id == id) {
         g.mods_path = mods_path;
     } else {
@@ -609,12 +582,7 @@ fn set_game_mods_path(id: String, name: String, mods_path: String) -> Result<(),
             cfg.active_game_id = id.clone();
         }
     }
-    let is_active = cfg.active_game_id == id;
-    save_config(&cfg)?;
-    if is_active {
-        sync_game_persist(&cfg, &id, &saved_path)?;
-    }
-    Ok(())
+    save_config(&cfg)
 }
 
 /// 设置自定义游戏的 GameBanana 市场绑定（gb_game_id / gb_category_id，0 = 解除绑定）
@@ -1691,105 +1659,6 @@ fn save_mod_cover(
     Ok("_cover.png".to_string())
 }
 
-// ===== Persist Bridge 命令 =====
-
-/// 获取当前游戏的 persist 状态
-#[tauri::command]
-fn get_persist_status() -> PersistStatus {
-    let cfg = load_config();
-    PersistStatus {
-        enabled: cfg.persist_enabled,
-        cache_size: cfg.persist_cache_size,
-    }
-}
-
-#[derive(serde::Serialize)]
-struct PersistStatus {
-    enabled: bool,
-    cache_size: usize,
-}
-
-/// 设置 persist 开关
-#[tauri::command]
-fn set_persist_enabled(enabled: bool) -> Result<(), String> {
-    let mut cfg = load_config();
-    // 崩铁实测开启后 Mod 渲染异常，禁止在崩铁下启用（关闭放行，便于清理残留）
-    if enabled {
-        if let Some(game) = active_game(&cfg) {
-            if game.id == "starrail" {
-                return Err("Persist Bridge 与《崩坏：星穹铁道》暂不兼容".into());
-            }
-        }
-    }
-    cfg.persist_enabled = enabled;
-    save_config(&cfg)?;
-
-    // 对当前激活游戏执行迁移/还原
-    if let Some(game) = active_game(&cfg) {
-        let mods_path = game.mods_path.clone();
-        let mods_root = std::path::Path::new(&mods_path);
-        if let Some(root) = mods_root.parent() {
-            if enabled {
-                // 启用：迁移当前所有启用的 mod + 挂载 includer
-                persist::migrate_all_mods_at(root, mods_root)?;
-                persist::ensure_includer_mounted(root)?;
-                persist::rebuild_active_includes_at(root, mods_root)?;
-            } else {
-                // 禁用：还原所有 .qaqm-persistbak，清空缓存，并从 d3dx_user.ini / d3dx.ini 卸载挂载
-                persist::restore_all_mods_at(root, mods_root)?;
-                persist::clear_cache(root)?;
-                persist::unmount_includer(root)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-/// 清空 persist 缓存
-#[tauri::command]
-fn clear_persist_cache() -> Result<usize, String> {
-    let cfg = load_config();
-    let path = active_game(&cfg).map(|g| g.mods_path.clone()).unwrap_or_default();
-    let Some(root) = std::path::Path::new(&path).parent() else {
-        return Err("尚未配置 Mods 目录".into());
-    };
-    persist::clear_cache(root)
-}
-
-/// 设置 persist 缓存保留数量（0-50），并立即重建 include
-#[tauri::command]
-fn set_persist_cache_size(size: usize) -> Result<usize, String> {
-    let clamped = size.min(persist::MAX_CACHE_SIZE);
-    let mut cfg = load_config();
-    cfg.persist_cache_size = clamped;
-    save_config(&cfg)?;
-
-    // 若 persist 已启用，立即按新数量重建 include（让设置马上生效）
-    if cfg.persist_enabled {
-        if let Some(game) = active_game(&cfg) {
-            let path = game.mods_path.clone();
-            let mods_root = std::path::Path::new(&path);
-            if let Some(root) = mods_root.parent() {
-                let _ = persist::rebuild_active_includes_at(root, mods_root);
-            }
-        }
-    }
-    Ok(clamped)
-}
-
-/// 读取某个 mod 的 persist 状态（变量名 → 当前值）
-#[tauri::command]
-fn get_mod_persist_state(character: String, mod_name: String) -> Result<Vec<(String, String)>, String> {
-    let cfg = load_config();
-    let path = active_game(&cfg).map(|g| g.mods_path.clone()).unwrap_or_default();
-    if path.is_empty() {
-        return Err("尚未配置 Mods 目录".into());
-    }
-    let mods_root = std::path::Path::new(&path);
-    let mod_dir = mods_root.join(&character).join(&mod_name);
-    persist::read_mod_persist_values(mods_root, &mod_dir)
-}
-
 const MAIN_WINDOW_TITLE: &str = "小林若葉Manager";
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1962,11 +1831,6 @@ pub fn run() {
             launch_aurora,
             hide_builtin_game,
             unhide_builtin_game,
-            get_persist_status,
-            set_persist_enabled,
-            clear_persist_cache,
-            set_persist_cache_size,
-            get_mod_persist_state,
             market_categories,
             market_mods,
             market_search,

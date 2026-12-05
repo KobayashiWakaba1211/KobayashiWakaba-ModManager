@@ -107,9 +107,6 @@ pub struct ModpackResult {
     pub characters: usize,
     pub mods: usize,
     pub replaced: usize,
-    /// persist 联动数量（启用=纳入 Bridge 的 mod 数；禁用=还原的 ini 备份数）
-    pub persist_touched: usize,
-    pub persist_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -595,7 +592,6 @@ pub fn import(
     let mut replaced = 0usize;
     let mut mods = 0usize;
     let mut failed: Vec<PackFailure> = Vec::new();
-    let mut installed_dirs: Vec<PathBuf> = Vec::new();
     let mut characters: Vec<String> = Vec::new();
 
     emit_progress(app, 0, total, "准备导入…", "", 0, 0, 0);
@@ -648,7 +644,6 @@ pub fn import(
                 installed += 1;
                 if item.is_dir {
                     mods += 1;
-                    installed_dirs.push(item.dst.clone());
                 }
                 if !characters.contains(&item.character_dst) {
                     characters.push(item.character_dst.clone());
@@ -660,29 +655,6 @@ pub fn import(
             }),
         }
         emit_progress(app, i + 1, total, &label, &item.character_dst, installed, skipped, failed.len());
-    }
-
-    // persist 联动：启用则把新 mod 纳入 Bridge，禁用则还原随包带来的 .qaqm-persistbak
-    let cfg = crate::config::load_config();
-    let persist_enabled = cfg.persist_enabled;
-    let mut persist_touched = 0usize;
-    if let Some(game_root) = target_mods.parent() {
-        if persist_enabled {
-            for dir in &installed_dirs {
-                if let Ok(n) = crate::persist::migrate_mod_dir_at(game_root, target_mods, dir) {
-                    if n > 0 {
-                        persist_touched += 1;
-                    }
-                }
-            }
-            if !installed_dirs.is_empty() {
-                let _ = crate::persist::rebuild_active_includes_at(game_root, target_mods);
-            }
-        } else {
-            for dir in &installed_dirs {
-                persist_touched += crate::persist::restore_bak_in_dir(dir);
-            }
-        }
     }
 
     // 清理自己的临时解压目录
@@ -699,8 +671,6 @@ pub fn import(
         characters: characters.len(),
         mods,
         replaced,
-        persist_touched,
-        persist_enabled,
     })
 }
 

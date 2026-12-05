@@ -1030,14 +1030,13 @@ dependencies = [
 
 [[package]]
 name = "endfield-mod-manager"
-version = "0.4.1"
+version = "0.4.3"
 dependencies = [
  "pinyin",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
  "sevenz-rust2",
- "sha1",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
@@ -3717,17 +3716,6 @@ dependencies = [
  "lzma-rust2",
  "sha2 0.11.1",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "sha1"
-version = "0.10.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a978451301f4db1d02937a4ab3ccce137717b81826e79b7d49ffe3244a13c3b8"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.2.17",
- "digest 0.10.7",
 ]
 
 [[package]]

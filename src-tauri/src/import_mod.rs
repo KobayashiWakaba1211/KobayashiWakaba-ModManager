@@ -220,7 +220,6 @@ pub fn import_mod_named(
             return Err("目标位置位于源文件夹内部，已取消导入".into());
         }
         copy_dir_all(src_path, &target).map_err(|e| format!("复制文件夹失败: {e}"))?;
-        sync_imported_mod_persist(Path::new(mods_path), &target);
         return Ok(mod_name);
     }
 
@@ -233,28 +232,12 @@ pub fn import_mod_named(
             // 解压内容整体作为外层，保持压缩包原有目录层次不动
             // （有的 mod 就是多层目录、多个 ini，不做任何折叠）
             move_dir_all(&tmp, &target).map_err(|e| format!("移动到目标失败: {e}"))?;
-            sync_imported_mod_persist(Path::new(mods_path), &target);
-            Ok(mod_name)
+                Ok(mod_name)
         }
         Err(e) => {
             let _ = fs::remove_dir_all(&tmp);
             Err(e)
         }
-    }
-}
-
-/// 新导入 Mod 后同步 Persist Bridge（启用时托管并挂载，未启用时还原随包带来的备份）
-fn sync_imported_mod_persist(mods_root: &Path, mod_dir: &Path) {
-    let Some(game_root) = mods_root.parent() else {
-        return;
-    };
-    let cfg = crate::config::load_config();
-    if cfg.persist_enabled {
-        let _ = crate::persist::migrate_mod_dir_at(game_root, mods_root, mod_dir);
-        let _ = crate::persist::ensure_includer_mounted(game_root);
-        let _ = crate::persist::rebuild_active_includes_at(game_root, mods_root);
-    } else {
-        let _ = crate::persist::restore_bak_in_dir(mod_dir);
     }
 }
 

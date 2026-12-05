@@ -120,8 +120,6 @@ type ModpackResult = {
   characters: number;
   mods: number;
   replaced: number;
-  persist_touched: number;
-  persist_enabled: boolean;
 };
 
 /** 内置游戏信息 */
@@ -224,8 +222,6 @@ function App() {
   const [error, setError] = useState("");
   const [msg, setMsg] = useState("");
   const [busy, setBusy] = useState(false);
-  const [persistEnabled, setPersistEnabled] = useState(false);
-  const [persistCacheSize, setPersistCacheSize] = useState(30);
   // 角色卡片宽度（系统设置滑块，120~260px，持久化到 config.json）
   const [cardSize, setCardSize] = useState(() => {
     const v = Number(localStorage.getItem("qaqm.cardSize"));
@@ -636,10 +632,9 @@ function App() {
     try {
       const active = await invoke<string>("get_active_game_id");
       const path = await invoke<string>("get_mods_path");
-      const [gs, ps, persist, single] = await Promise.all([
+      const [gs, ps, single] = await Promise.all([
         path ? invoke<CharacterGroup[]>("scan") : Promise.resolve([]),
         invoke<Preset[]>("list_presets"),
-        invoke<{ enabled: boolean; cache_size: number }>("get_persist_status"),
         invoke<boolean>("get_single_mode"),
       ]);
       const [currentActive, currentPath] = await Promise.all([
@@ -656,8 +651,6 @@ function App() {
       setGroups(gs);
       if (!path) setSelectedChar("");
       setPresets(ps);
-      setPersistEnabled(persist.enabled);
-      setPersistCacheSize(persist.cache_size);
       setSingleMode(single);
       localStorage.setItem("qaqm.singleMode", single ? "1" : "0");
       if (!skipOverlayNotify) {
@@ -984,34 +977,6 @@ function App() {
     }
   }
 
-  async function handleTogglePersist() {
-    setError("");
-    setMsg("");
-    // 崩铁实测开启 Persist 后 Mod 渲染异常，禁止启用（关闭放行，便于清理残留）
-    if (!persistEnabled && activeGameId === "starrail") {
-      setError("Persist Bridge 与《崩坏：星穹铁道》暂不兼容，已停用该功能");
-      return;
-    }
-    try {
-      const next = !persistEnabled;
-      await invoke("set_persist_enabled", { enabled: next });
-      setPersistEnabled(next);
-      setMsg(next ? "Persist Bridge 已启用（需重启游戏生效）" : "Persist Bridge 已禁用，已还原 mod 文件");
-    } catch (e) {
-      setError(String(e));
-    }
-  }
-
-  async function handleClearPersistCache() {
-    setError("");
-    try {
-      const n = await invoke<number>("clear_persist_cache");
-      setMsg(`已清空 ${n} 个 persist 缓存文件`);
-    } catch (e) {
-      setError(String(e));
-    }
-  }
-
   /** 手动选择压缩包批量导入（与拖拽走同一流程） */
   async function handlePickArchives() {
     setError("");
@@ -1097,16 +1062,6 @@ function App() {
       setMsg(`角色已重命名为「${applied}」`);
       if (selectedChar === oldName) setSelectedChar(applied);
       await refresh();
-    } catch (e) {
-      setError(String(e));
-    }
-  }
-
-  async function handleCacheSizeChange(size: number) {
-    setError("");
-    try {
-      const applied = await invoke<number>("set_persist_cache_size", { size });
-      setPersistCacheSize(applied);
     } catch (e) {
       setError(String(e));
     }
@@ -1373,11 +1328,6 @@ function App() {
             <AboutView />
           ) : (
             <SettingsView
-              persistEnabled={persistEnabled}
-              persistCacheSize={persistCacheSize}
-              onTogglePersist={handleTogglePersist}
-              onClearPersist={handleClearPersistCache}
-              onCacheSizeChange={handleCacheSizeChange}
               downloadDir={downloadDir}
               onChangeDownloadDir={handleChangeDownloadDir}
               activeGameName={games.find((g) => g.id === activeGameId)?.name || activeGameId}
@@ -5104,7 +5054,7 @@ function PresetsView({
         <div>
           <h2>预设配置</h2>
           <div className="subtitle">
-            保存当前启用的 Mod 组合，一键切换。部件的切换状态由 Persist Bridge 自动保存，不包含在预设内。
+            保存当前启用的 Mod 组合，一键切换。预设不包含 Mod 部件的切换状态。
           </div>
         </div>
       </div>
@@ -5579,7 +5529,7 @@ function AboutView() {
   const AUTHOR_URL = "https://github.com/KobayashiWakaba1211";
   // 版本号从运行时读取（tauri.conf.json 的 version），避免手动同步遗漏；
   // 读取失败时回退到打包时的常量（tauri build 会注入 TAURI_ENV_* ？不可靠，故再留一份手写兜底）
-  const FALLBACK_VERSION = "0.4.1";
+  const FALLBACK_VERSION = "0.4.3";
   const [appVersion, setAppVersion] = useState(FALLBACK_VERSION);
 
   // 完整许可清单：悬浮预览 + 点击打开 txt
@@ -5788,7 +5738,7 @@ function AboutView() {
                 由于继承了 <strong>QAQM 的 Mod 结构</strong>，可以直接接管 QAQM 已有的配置，无需重新整理 Mod 目录。
               </li>
               <li>
-                <strong>Persist Bridge 缓存</strong>功能同样可以无缝接管，切换过来后不需要重建。
+                旧版 Persist Bridge 缓存功能已暂时移除；已有桥接文件和备份不会自动删除或还原。
               </li>
             </ul>
           </div>
@@ -6026,11 +5976,6 @@ function PersonalizationView({
 }
 
 function SettingsView({
-  persistEnabled,
-  persistCacheSize,
-  onTogglePersist,
-  onClearPersist,
-  onCacheSizeChange,
   downloadDir,
   onChangeDownloadDir,
   activeGameName,
@@ -6048,11 +5993,6 @@ function SettingsView({
   launchConfig,
   onSaveLaunchConfig,
 }: {
-  persistEnabled: boolean;
-  persistCacheSize: number;
-  onTogglePersist: () => void;
-  onClearPersist: () => void;
-  onCacheSizeChange: (size: number) => void;
   downloadDir: string;
   onChangeDownloadDir: () => void;
   activeGameName: string;
@@ -6076,8 +6016,6 @@ function SettingsView({
     launch_args?: string;
   }) => void;
 }) {
-  // 手动输入框的本地值（失焦/回车时才提交，避免每敲一下都重建）
-  const [cacheInput, setCacheInput] = useState(String(persistCacheSize));
   const [auroraPath, setAuroraPath] = useState(() => localStorage.getItem("emm.neverness.aurora_launcher") || "");
   const [auroraError, setAuroraError] = useState("");
   const [pakRootSelectionError, setPakRootSelectionError] = useState("");
@@ -6137,29 +6075,12 @@ function SettingsView({
     }
   }
 
-  useEffect(() => {
-    setCacheInput(String(persistCacheSize));
-  }, [persistCacheSize]);
-
-  const commitCacheInput = () => {
-    const n = Number(cacheInput);
-    if (cacheInput.trim() === "" || !Number.isFinite(n)) {
-      setCacheInput(String(persistCacheSize));
-      return;
-    }
-    const clamped = Math.max(0, Math.min(50, Math.round(n)));
-    setCacheInput(String(clamped));
-    if (clamped !== persistCacheSize) {
-      onCacheSizeChange(clamped);
-    }
-  };
-
   return (
     <div className="view">
       <div className="view-header">
         <div>
           <h2>系统设置</h2>
-          <div className="subtitle">{activeGameId === "neverness" ? "当前游戏与下载配置" : "当前游戏、下载与 Persist Bridge 配置"}</div>
+          <div className="subtitle">当前游戏与下载配置</div>
         </div>
       </div>
 
@@ -6303,58 +6224,12 @@ function SettingsView({
       </div>
 
       {activeGameId !== "neverness" && <div className="settings-section">
-        <h3 className="settings-section-title">Persist Bridge</h3>
+        <h3 className="settings-section-title">Persist Bridge 已暂时移除</h3>
         <div className="persist-card">
-          <div className="persist-row">
-            <span>启用 Persist Bridge</span>
-            <label className="switch">
-              <input type="checkbox" checked={persistEnabled} onChange={onTogglePersist} />
-              <span className="slider" />
-            </label>
-          </div>
-        {activeGameId === "starrail" && (
           <p className="persist-desc" role="alert">
-            Persist Bridge 与《崩坏：星穹铁道》暂不兼容（开启会导致 Mod 渲染异常），已在当前游戏停用。
+            由于原有功能架构过于老旧，可能与部分 Mod 产生严重冲突，缓存功能已暂时移除，未来将以更安全的方式重构。
+            已有桥接文件、缓存、备份和被改写的 Mod INI 不会自动删除或还原；部分旧 Mod 仍可能依赖这些文件。
           </p>
-        )}
-        <p className="persist-desc">
-          开启后，管理器接管 mod 的 global persist 变量，使 mod 切走再切回后，部件切换状态（如裙子、上衣、饰品）不丢失。
-          <br />开启或关闭后需重启游戏才生效。
-        </p>
-
-        <div className="cache-size-row">
-          <label>
-            缓存保留数量：
-            <input
-              type="number"
-              min={0}
-              max={50}
-              value={cacheInput}
-              onChange={(e) => setCacheInput(e.target.value)}
-              onBlur={commitCacheInput}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  e.currentTarget.blur();
-                }
-              }}
-            />
-            个 Mod
-          </label>
-          <input
-            type="range"
-            min={0}
-            max={50}
-            step={1}
-            value={persistCacheSize}
-            onChange={(e) => onCacheSizeChange(Number(e.target.value))}
-          />
-          <p className="cache-size-hint">
-            除当前启用的 Mod 外，额外记住最近切换过的 Mod 部件状态。0 = 只保留当前启用的。
-            数值越大占用越多（每个 Mod 平均 50 个 persist 变量），上限 50。改动立即生效。
-          </p>
-        </div>
-
-        <button className="clear-cache" onClick={onClearPersist}>🧹 清空 Persist 缓存</button>
         </div>
       </div>}
 
