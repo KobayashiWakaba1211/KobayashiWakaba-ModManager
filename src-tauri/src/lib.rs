@@ -1330,8 +1330,8 @@ fn set_mod_note(character: String, mod_name: String, note: String) -> Result<(),
 
 /// 保存异环 PAK Mod 备注，不写入 Mod 目录。
 #[tauri::command]
-fn set_pak_mod_note(active: String, disabled: String, character: String, mod_name: String, enabled: bool, note: String) -> Result<(), String> {
-    pak::validate_pak_entry(&active, &disabled, &character, &mod_name, enabled)?;
+fn set_pak_mod_note(repo: String, character: String, mod_name: String, note: String) -> Result<(), String> {
+    pak::validate_pak_entry(&repo, &character, &mod_name)?;
     let mut cfg = load_config();
     let game = cfg.games.iter_mut().find(|game| game.id == "neverness").ok_or("异环游戏配置不存在")?;
     let key = format!("{character}/{mod_name}");
@@ -1727,6 +1727,9 @@ pub fn run() {
             pak::pak_active_path,
             pak::pak_root_from_launcher,
             pak::pak_scan,
+            pak::pak_has_unmanaged_pak,
+            pak::pak_list_unmanaged,
+            pak::pak_migrate_legacy,
             pak::pak_list_characters,
             pak::pak_initialize_characters,
             pak::pak_add_character,

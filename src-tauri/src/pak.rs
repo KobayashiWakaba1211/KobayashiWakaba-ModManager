@@ -105,11 +105,10 @@ fn collect_pak_hotkeys(dir: &Path, found: &mut BTreeSet<PakHotkey>, depth: usize
 
 /// 只读嗅探所选异环 Mod 的 UCAS 切换按键；无法识别的资源返回空列表。
 #[tauri::command]
-pub async fn pak_get_hotkeys(active: String, disabled: String, character: String, name: String, enabled: bool) -> Result<Vec<PakHotkey>, String> {
+pub async fn pak_get_hotkeys(repo: String, character: String, name: String) -> Result<Vec<PakHotkey>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let (a, b) = roots(&active, &disabled)?;
-        let root = if enabled { &a } else { &b };
-        let dir = safe_child(root, &character, &name)?;
+        let r = repo_only(&repo)?;
+        let dir = safe_child(&r, &character, &name)?;
         let meta = fs::symlink_metadata(&dir).map_err(|e| e.to_string())?;
         if is_link(&meta) || !meta.is_dir() { return Err("Mod 目录无效或包含链接".into()); }
         let mut found = BTreeSet::new();
@@ -225,11 +224,376 @@ fn segment(value: &str) -> Result<&str, String> {
     }
 }
 
-fn roots(active: &str, disabled: &str) -> Result<(PathBuf, PathBuf), String> {
-    let a = fs::canonicalize(active).map_err(|e| format!("无法访问生效目录: {e}"))?;
-    let b = fs::canonicalize(disabled).map_err(|e| format!("无法访问停用目录: {e}"))?;
-    if !a.is_dir() || !b.is_dir() || a.starts_with(&b) || b.starts_with(&a) { return Err("生效目录和停用目录必须是互不包含的现有目录".into()); }
-    Ok((a, b))
+fn repo_only(repo: &str) -> Result<PathBuf, String> {
+    let trimmed = repo.trim();
+    if trimmed.is_empty() { return Err("尚未配置异环 Mod 仓库目录".into()); }
+    let r = fs::canonicalize(trimmed).map_err(|e| format!("无法访问 Mod 仓库目录: {e}"))?;
+    let meta = fs::symlink_metadata(&r).map_err(|e| format!("读取 Mod 仓库目录失败: {e}"))?;
+    if !meta.is_dir() || is_link(&meta) { return Err("Mod 仓库目录必须是普通文件夹".into()); }
+    Ok(r)
+}
+
+fn roots(repo: &str, active: &str) -> Result<(PathBuf, PathBuf), String> {
+    let r = repo_only(repo)?;
+    let active_trimmed = active.trim();
+    if active_trimmed.is_empty() { return Err("尚未配置异环游戏根目录".into()); }
+    let a = match fs::canonicalize(active_trimmed) {
+        Ok(path) => {
+            let meta = fs::symlink_metadata(&path).map_err(|e| format!("读取生效目录失败: {e}"))?;
+            if !meta.is_dir() || is_link(&meta) { return Err("游戏生效目录必须是普通文件夹".into()); }
+            path
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let p = Path::new(active_trimmed);
+            let parent = p.parent().ok_or("无效的游戏生效目录")?;
+            let folder = p.file_name().ok_or("无效的游戏生效目录")?;
+            let canon_parent = fs::canonicalize(parent).map_err(|err| format!("无法访问 Paks 目录: {err}"))?;
+            if !canon_parent.is_dir() { return Err("游戏 Paks 目录不存在".into()); }
+            canon_parent.join(folder)
+        }
+        Err(e) => return Err(format!("无法访问生效目录: {e}")),
+    };
+    if a.starts_with(&r) || r.starts_with(&a) { return Err("Mod 仓库目录和游戏生效目录必须是互不包含的目录".into()); }
+    Ok((r, a))
+}
+
+#[derive(Debug)]
+enum ActiveSlot {
+    Absent,
+    JunctionToRepo { canonical_target: PathBuf },
+    DanglingJunctionToRepo,
+    ForeignLink(String),
+    RealDir,
+    OtherFile,
+}
+
+#[cfg(windows)]
+mod junction {
+    use super::*;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_NOT_A_REPARSE_POINT, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, GetVolumeInformationW, GetVolumePathNameW, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::{FSCTL_GET_REPARSE_POINT, FSCTL_SET_REPARSE_POINT};
+    const MAXIMUM_REPARSE_DATA_BUFFER_SIZE: usize = 16 * 1024;
+
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+    const FILE_SUPPORTS_REPARSE_POINTS: u32 = 0x0000_0080;
+
+    fn encode_utf16_nul(path: &Path) -> Vec<u16> {
+        path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    pub(super) fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+        let s = path.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            if !rest.to_ascii_uppercase().starts_with(r"UNC\") {
+                return PathBuf::from(rest);
+            }
+        }
+        path.to_path_buf()
+    }
+
+    fn has_parent_dir(path: &Path) -> bool {
+        path.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    }
+
+    fn windows_path_starts_with_strict(child: &Path, parent: &Path) -> bool {
+        if has_parent_dir(child) || has_parent_dir(parent) {
+            return false;
+        }
+        let child_parts: Vec<String> = child.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect();
+        let parent_parts: Vec<String> = parent.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect();
+        child_parts.len() > parent_parts.len() && child_parts.starts_with(&parent_parts)
+    }
+
+    /// 检查目录所在卷是否支持 NTFS/ReFS 重解析点（目录联接）。
+    pub(super) fn ensure_ntfs_volume(path: &Path) -> Result<(), String> {
+        let existing = path.ancestors().find(|p| p.exists()).ok_or("无法定位目标磁盘路径")?;
+        let wide = encode_utf16_nul(existing);
+        let mut vol_buf = vec![0u16; 512];
+        let ok = unsafe { GetVolumePathNameW(wide.as_ptr(), vol_buf.as_mut_ptr(), vol_buf.len() as u32) };
+        if ok == 0 {
+            return Err(format!("无法识别所在磁盘卷: {}", std::io::Error::last_os_error()));
+        }
+        let mut flags: u32 = 0;
+        let mut fs_buf = vec![0u16; 64];
+        let info_ok = unsafe {
+            GetVolumeInformationW(
+                vol_buf.as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut flags,
+                fs_buf.as_mut_ptr(),
+                fs_buf.len() as u32,
+            )
+        };
+        if info_ok == 0 {
+            return Err(format!("无法读取磁盘文件系统信息: {}", std::io::Error::last_os_error()));
+        }
+        let fs_len = fs_buf.iter().position(|&c| c == 0).unwrap_or(fs_buf.len());
+        let fs_name = String::from_utf16_lossy(&fs_buf[..fs_len]);
+        if (flags & FILE_SUPPORTS_REPARSE_POINTS) == 0 {
+            return Err(format!("游戏目录所在磁盘格式为 {fs_name}，不支持 NTFS 目录联接 (Junction)"));
+        }
+        Ok(())
+    }
+
+    fn normalize_target_for_junction(target_dir: &Path) -> Result<String, String> {
+        let canon = fs::canonicalize(target_dir).map_err(|e| format!("无法规范化目标目录: {e}"))?;
+        let text = canon.to_str().ok_or("目标路径包含不受支持的字符")?;
+        if text.to_ascii_uppercase().starts_with(r"\\?\UNC\") || (text.starts_with(r"\\") && !text.starts_with(r"\\?\")) {
+            return Err("网络共享 (UNC) 路径不支持作为 NTFS 目录联接目标".into());
+        }
+        Ok(text.strip_prefix(r"\\?\").unwrap_or(text).to_string())
+    }
+
+    /// 创建无需管理员权限的 NTFS 目录联接 (`link_path` -> `target_dir`)。
+    pub(super) fn create_junction(link_path: &Path, target_dir: &Path) -> Result<(), String> {
+        let target_meta = fs::symlink_metadata(target_dir).map_err(|e| format!("读取仓库 Mod 目录失败: {e}"))?;
+        if !target_meta.is_dir() || is_link(&target_meta) {
+            return Err("仓库 Mod 目录无效或包含重解析点".into());
+        }
+        ensure_ntfs_volume(link_path)?;
+        match fs::symlink_metadata(link_path) {
+            Ok(_) => return Err("生效目录位置已存在同名项，未创建联接".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(format!("检查生效目录失败: {e}")),
+        }
+
+        let clean_target = normalize_target_for_junction(target_dir)?;
+        let substitute = format!(r"\??\{clean_target}");
+        let sub_u16: Vec<u16> = substitute.encode_utf16().collect();
+        let print_u16: Vec<u16> = clean_target.encode_utf16().collect();
+        let sub_bytes = sub_u16.len().checked_mul(2).and_then(|n| u16::try_from(n).ok()).ok_or("目标路径过长")?;
+        let print_bytes = print_u16.len().checked_mul(2).and_then(|n| u16::try_from(n).ok()).ok_or("目标路径过长")?;
+        let reparse_data_len = 8usize + sub_bytes as usize + 2 + print_bytes as usize + 2;
+        let total_len = 8usize + reparse_data_len;
+        if total_len > MAXIMUM_REPARSE_DATA_BUFFER_SIZE as usize {
+            return Err("目标路径过长，超出 NTFS 目录联接缓冲区上限".into());
+        }
+
+        let mut raw = vec![0u32; total_len.div_ceil(4)];
+        let buf = unsafe { std::slice::from_raw_parts_mut(raw.as_mut_ptr().cast::<u8>(), total_len) };
+        buf[0..4].copy_from_slice(&IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
+        buf[4..6].copy_from_slice(&(reparse_data_len as u16).to_le_bytes());
+        buf[6..8].copy_from_slice(&0u16.to_le_bytes());
+        buf[8..10].copy_from_slice(&0u16.to_le_bytes());
+        buf[10..12].copy_from_slice(&sub_bytes.to_le_bytes());
+        buf[12..14].copy_from_slice(&(sub_bytes + 2).to_le_bytes());
+        buf[14..16].copy_from_slice(&print_bytes.to_le_bytes());
+        let mut cursor = 16usize;
+        for ch in sub_u16 {
+            buf[cursor..cursor + 2].copy_from_slice(&ch.to_le_bytes());
+            cursor += 2;
+        }
+        buf[cursor..cursor + 2].copy_from_slice(&0u16.to_le_bytes());
+        cursor += 2;
+        for ch in print_u16 {
+            buf[cursor..cursor + 2].copy_from_slice(&ch.to_le_bytes());
+            cursor += 2;
+        }
+        buf[cursor..cursor + 2].copy_from_slice(&0u16.to_le_bytes());
+
+        if let Some(parent) = link_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("创建联接父目录失败: {e}"))?;
+        }
+        fs::create_dir(link_path).map_err(|e| format!("创建联接占位目录失败: {e}"))?;
+
+        let wide = encode_utf16_nul(link_path);
+        let result = unsafe {
+            let handle: HANDLE = CreateFileW(
+                wide.as_ptr(),
+                GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            );
+            if handle == INVALID_HANDLE_VALUE {
+                Err(format!("打开联接句柄失败: {}", std::io::Error::last_os_error()))
+            } else {
+                let mut returned: u32 = 0;
+                let ok = DeviceIoControl(
+                    handle,
+                    FSCTL_SET_REPARSE_POINT,
+                    raw.as_ptr().cast(),
+                    total_len as u32,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                );
+                let err = if ok == 0 {
+                    Some(format!("设置 NTFS 目录联接失败: {}", std::io::Error::last_os_error()))
+                } else {
+                    None
+                };
+                CloseHandle(handle);
+                match err { Some(msg) => Err(msg), None => Ok(()) }
+            }
+        };
+        if result.is_err() {
+            let _ = fs::remove_dir(link_path);
+        }
+        result
+    }
+
+    fn read_reparse_point(link_path: &Path) -> Result<Option<(u32, String)>, String> {
+        let wide = encode_utf16_nul(link_path);
+        let mut raw = vec![0u32; (MAXIMUM_REPARSE_DATA_BUFFER_SIZE as usize).div_ceil(4)];
+        let mut returned: u32 = 0;
+        let ok = unsafe {
+            let handle: HANDLE = CreateFileW(
+                wide.as_ptr(),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            );
+            if handle == INVALID_HANDLE_VALUE {
+                return Err(format!("读取重解析点句柄失败: {}", std::io::Error::last_os_error()));
+            }
+            let ok = DeviceIoControl(
+                handle,
+                FSCTL_GET_REPARSE_POINT,
+                std::ptr::null(),
+                0,
+                raw.as_mut_ptr().cast(),
+                (raw.len() * 4) as u32,
+                &mut returned,
+                std::ptr::null_mut(),
+            );
+            let os_err = std::io::Error::last_os_error();
+            CloseHandle(handle);
+            if ok == 0 {
+                if os_err.raw_os_error() == Some(ERROR_NOT_A_REPARSE_POINT as i32) {
+                    return Ok(None);
+                }
+                return Err(format!("读取 NTFS 重解析点失败: {os_err}"));
+            }
+            ok
+        };
+        let _ = ok;
+        let len = returned as usize;
+        if len < 16 {
+            return Err("重解析点数据不完整".into());
+        }
+        let buf = unsafe { std::slice::from_raw_parts(raw.as_ptr().cast::<u8>(), len) };
+        let tag = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        if tag != IO_REPARSE_TAG_MOUNT_POINT {
+            return Ok(Some((tag, String::new())));
+        }
+        let sub_off = u16::from_le_bytes([buf[8], buf[9]]) as usize;
+        let sub_len = u16::from_le_bytes([buf[10], buf[11]]) as usize;
+        let print_off = u16::from_le_bytes([buf[12], buf[13]]) as usize;
+        let print_len = u16::from_le_bytes([buf[14], buf[15]]) as usize;
+        let path_area = &buf[16..len];
+        let (off, byte_len) = if sub_len > 0 { (sub_off, sub_len) } else { (print_off, print_len) };
+        if byte_len % 2 != 0 || off.checked_add(byte_len).is_none_or(|end| end > path_area.len()) {
+            return Err("重解析点路径偏移越界".into());
+        }
+        let units: Vec<u16> = path_area[off..off + byte_len]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let raw_str = String::from_utf16_lossy(&units);
+        let stripped = raw_str.strip_prefix(r"\??\").unwrap_or(&raw_str);
+        Ok(Some((tag, stripped.to_string())))
+    }
+
+    pub(super) fn inspect_active_slot(slot_path: &Path, repo_root: &Path) -> Result<ActiveSlot, String> {
+        let meta = match fs::symlink_metadata(slot_path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ActiveSlot::Absent),
+            Err(e) => return Err(format!("检查生效目录槽位失败: {e}")),
+        };
+        if !is_link(&meta) {
+            return Ok(if meta.is_dir() { ActiveSlot::RealDir } else { ActiveSlot::OtherFile });
+        }
+        let Some((tag, target_str)) = read_reparse_point(slot_path)? else {
+            return Ok(ActiveSlot::ForeignLink("无效的重解析点".into()));
+        };
+        if tag != IO_REPARSE_TAG_MOUNT_POINT {
+            return Ok(ActiveSlot::ForeignLink(format!("重解析点类型不受支持 (0x{tag:08X})")));
+        }
+        if target_str.is_empty() || target_str.to_ascii_uppercase().starts_with(r"UNC\") {
+            return Ok(ActiveSlot::ForeignLink("不支持的联接目标".into()));
+        }
+        let target_path = Path::new(&target_str);
+        if has_parent_dir(target_path) {
+            return Ok(ActiveSlot::ForeignLink("联接目标包含相对父路径".into()));
+        }
+        match fs::canonicalize(target_path) {
+            Ok(canon_target) => {
+                if canon_target.starts_with(repo_root) && canon_target != repo_root {
+                    Ok(ActiveSlot::JunctionToRepo { canonical_target: canon_target })
+                } else {
+                    Ok(ActiveSlot::ForeignLink(format!("指向仓库外目录: {target_str}")))
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let clean_repo = strip_verbatim_prefix(repo_root);
+                if windows_path_starts_with_strict(target_path, &clean_repo) {
+                    Ok(ActiveSlot::DanglingJunctionToRepo)
+                } else {
+                    Ok(ActiveSlot::ForeignLink(format!("悬空联接指向仓库外目录: {target_str}")))
+                }
+            }
+            Err(e) => Ok(ActiveSlot::ForeignLink(format!("无法访问联接目标: {e}"))),
+        }
+    }
+
+    pub(super) fn remove_junction(link_path: &Path, repo_root: &Path) -> Result<(), String> {
+        match inspect_active_slot(link_path, repo_root)? {
+            ActiveSlot::Absent => Ok(()),
+            ActiveSlot::JunctionToRepo { .. } | ActiveSlot::DanglingJunctionToRepo => {
+                fs::remove_dir(link_path).map_err(|e| format!("移除目录联接失败: {e}"))
+            }
+            ActiveSlot::RealDir => Err("目标位置是实体文件夹而非目录联接，已中止操作".into()),
+            ActiveSlot::OtherFile => Err("目标位置是普通文件而非目录联接，已中止操作".into()),
+            ActiveSlot::ForeignLink(reason) => Err(format!("检测到非本管理器创建的链接（{reason}），已中止移除")),
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod junction {
+    use super::*;
+    pub(super) fn ensure_ntfs_volume(_path: &Path) -> Result<(), String> { Err("仅 Windows 支持 NTFS 目录联接".into()) }
+    pub(super) fn create_junction(_link_path: &Path, _target_dir: &Path) -> Result<(), String> { Err("仅 Windows 支持 NTFS 目录联接".into()) }
+    pub(super) fn inspect_active_slot(_slot_path: &Path, _repo_root: &Path) -> Result<ActiveSlot, String> { Err("仅 Windows 支持 NTFS 目录联接".into()) }
+    pub(super) fn remove_junction(_link_path: &Path, _repo_root: &Path) -> Result<(), String> { Err("仅 Windows 支持 NTFS 目录联接".into()) }
+}
+
+fn cleanup_empty_active_char_dir(active_root: &Path, character: &str) {
+    let char_dir = active_root.join(character);
+    if let Ok(meta) = fs::symlink_metadata(&char_dir) {
+        if meta.is_dir() && !is_link(&meta) {
+            let _ = fs::remove_dir(&char_dir);
+        }
+    }
+}
+
+fn contains_any_link(dir: &Path) -> Result<bool, String> {
+    let meta = fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
+    if is_link(&meta) { return Ok(true); }
+    if !meta.is_dir() { return Ok(false); }
+    for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let child_meta = fs::symlink_metadata(entry.path()).map_err(|e| e.to_string())?;
+        if is_link(&child_meta) { return Ok(true); }
+        if child_meta.is_dir() && contains_any_link(&entry.path())? { return Ok(true); }
+    }
+    Ok(false)
 }
 
 fn groups(dir: &Path) -> Result<usize, String> {
@@ -260,9 +624,14 @@ fn groups(dir: &Path) -> Result<usize, String> {
 fn safe_child(root: &Path, character: &str, name: &str) -> Result<PathBuf, String> {
     let character = segment(character)?; let name = segment(name)?;
     let char_path = root.join(character);
-    if char_path.exists() {
-        let canonical = fs::canonicalize(&char_path).map_err(|e| e.to_string())?;
-        if !canonical.starts_with(root) || is_link(&fs::symlink_metadata(&char_path).map_err(|e| e.to_string())?) { return Err("角色目录包含不安全的链接".into()); }
+    match fs::symlink_metadata(&char_path) {
+        Ok(meta) => {
+            if is_link(&meta) || !meta.is_dir() { return Err("角色目录不是安全的普通文件夹".into()); }
+            let canonical = fs::canonicalize(&char_path).map_err(|e| e.to_string())?;
+            if !canonical.starts_with(root) { return Err("角色目录超出根目录".into()); }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(format!("检查角色目录失败: {e}")),
     }
     Ok(char_path.join(name))
 }
@@ -314,14 +683,12 @@ fn find_pak_cover(dir: &Path) -> String {
 }
 
 /// 为市场安装的 PAK 保存封面；保留压缩包中已有的预览图片。
-pub(crate) fn save_market_cover(active: &str, disabled: &str, character: &str, name: &str, bytes: &[u8], ext: &str) -> Result<(), String> {
+pub(crate) fn save_market_cover(repo: &str, character: &str, name: &str, bytes: &[u8], ext: &str) -> Result<(), String> {
     use std::io::Write;
     if !["png", "jpg", "webp"].contains(&ext) { return Err("不支持的封面格式".into()); }
     let _guard = PAK_LOCK.lock().map_err(|e| e.to_string())?;
-    let (a, b) = roots(active, disabled)?;
-    let dir = safe_child(&a, character, name)?;
-    let other = safe_child(&b, character, name)?;
-    if other.exists() { return Err("两个目录存在同名 Mod".into()); }
+    let r = repo_only(repo)?;
+    let dir = safe_child(&r, character, name)?;
     let metadata = fs::symlink_metadata(&dir).map_err(|e| e.to_string())?;
     if !metadata.is_dir() || is_link(&metadata) { return Err("Mod 不是普通目录".into()); }
     if !find_pak_cover(&dir).is_empty() { return Ok(()); }
@@ -330,72 +697,419 @@ pub(crate) fn save_market_cover(active: &str, disabled: &str, character: &str, n
     file.write_all(bytes).map_err(|e| format!("写入封面失败: {e}"))
 }
 
-/// 列出生效目录和停用目录中实际存在的角色文件夹（包括空文件夹）。
+/// 列出 Mod 仓库中实际存在的角色文件夹（包括空文件夹）。
 #[tauri::command]
-pub fn pak_list_characters(active: String, disabled: String) -> Result<Vec<String>, String> {
+pub fn pak_list_characters(repo: String) -> Result<Vec<String>, String> {
     let _guard = PAK_LOCK.lock().map_err(|e| e.to_string())?;
-    let (a, b) = roots(&active, &disabled)?;
+    let r = repo_only(&repo)?;
     let mut names = BTreeSet::new();
-    for root in [&a, &b] {
-        for entry in fs::read_dir(root).map_err(|e| e.to_string())? {
-            let entry = entry.map_err(|e| e.to_string())?;
-            let meta = fs::symlink_metadata(entry.path()).map_err(|e| e.to_string())?;
-            if is_link(&meta) { return Err(format!("角色目录包含链接或重解析点: {}", entry.path().display())); }
-            if meta.is_dir() { names.insert(entry.file_name().to_string_lossy().into_owned()); }
-        }
+    for entry in fs::read_dir(r).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let meta = fs::symlink_metadata(entry.path()).map_err(|e| e.to_string())?;
+        if is_link(&meta) { return Err(format!("角色目录包含链接或重解析点: {}", entry.path().display())); }
+        if meta.is_dir() { names.insert(entry.file_name().to_string_lossy().into_owned()); }
     }
     Ok(names.into_iter().collect())
 }
 
-/// 在生效目录创建空角色文件夹，不覆盖现有目录。
+/// 在 Mod 仓库创建空角色文件夹，不覆盖现有目录。
 #[tauri::command]
-pub fn pak_add_character(active: String, disabled: String, name: String) -> Result<(), String> {
+pub fn pak_add_character(repo: String, name: String) -> Result<(), String> {
     let name = segment(name.trim())?;
     let _guard = PAK_LOCK.lock().map_err(|e| e.to_string())?;
-    let (a, b) = roots(&active, &disabled)?;
-    for root in [&a, &b] {
-        match fs::symlink_metadata(root.join(name)) {
-            Ok(_) => return Err("角色目录已存在".into()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-            Err(e) => return Err(e.to_string()),
-        }
+    let r = repo_only(&repo)?;
+    match fs::symlink_metadata(r.join(name)) {
+        Ok(_) => return Err("角色目录已存在".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.to_string()),
     }
-    fs::create_dir(a.join(name)).map_err(|e| format!("创建角色目录失败: {e}"))
+    fs::create_dir(r.join(name)).map_err(|e| format!("创建角色目录失败: {e}"))
 }
 
-pub fn pak_scan_blocking(active: String, disabled: String) -> Result<Vec<PakEntry>, String> {
+pub fn pak_scan_blocking(repo: String, active: String) -> Result<Vec<PakEntry>, String> {
     let _guard = PAK_LOCK.lock().map_err(|e| e.to_string())?;
-    let (a, b) = roots(&active, &disabled)?; let mut output: Vec<PakEntry> = Vec::new();
-    for (root, enabled) in [(&a, true), (&b, false)] {
-        for c in fs::read_dir(root).map_err(|e| e.to_string())? {
-            let c = c.map_err(|e| e.to_string())?;
-            let meta = fs::symlink_metadata(c.path()).map_err(|e| e.to_string())?;
-            if is_link(&meta) { return Err(format!("角色目录包含链接或重解析点: {}", c.path().display())); }
-            if !meta.is_dir() { continue; }
-            let character = c.file_name().to_string_lossy().to_string();
-            for m in fs::read_dir(c.path()).map_err(|e| e.to_string())? {
-                let m = m.map_err(|e| e.to_string())?;
-                let meta = fs::symlink_metadata(m.path()).map_err(|e| e.to_string())?;
-                if !meta.is_dir() && !is_link(&meta) { continue; }
-                let result = if is_link(&meta) { Err("不支持链接或重解析点".to_string()) } else { groups(&m.path()) };
-                let (count, error) = match result { Ok(count) => (count, None), Err(error) => (0, Some(error)) };
-                let modified = meta.modified().ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or_default();
-                let cover = if is_link(&meta) { String::new() } else { find_pak_cover(&m.path()) };
-                output.push(PakEntry { character: character.clone(), name: m.file_name().to_string_lossy().to_string(), enabled, groups: count, error, conflict: false, modified, cover });
+    let (r, a) = roots(&repo, &active)?;
+    let active_exists = a.exists();
+    let mut output: Vec<PakEntry> = Vec::new();
+    for c in fs::read_dir(&r).map_err(|e| e.to_string())? {
+        let c = c.map_err(|e| e.to_string())?;
+        let meta = fs::symlink_metadata(c.path()).map_err(|e| e.to_string())?;
+        if is_link(&meta) { return Err(format!("角色目录包含链接或重解析点: {}", c.path().display())); }
+        if !meta.is_dir() { continue; }
+        let character = c.file_name().to_string_lossy().to_string();
+        for m in fs::read_dir(c.path()).map_err(|e| e.to_string())? {
+            let m = m.map_err(|e| e.to_string())?;
+            let meta = fs::symlink_metadata(m.path()).map_err(|e| e.to_string())?;
+            if !meta.is_dir() && !is_link(&meta) { continue; }
+            let mod_name = m.file_name().to_string_lossy().to_string();
+            let modified = meta.modified().ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or_default();
+            if is_link(&meta) {
+                output.push(PakEntry {
+                    character: character.clone(),
+                    name: mod_name,
+                    enabled: false,
+                    groups: 0,
+                    error: Some("仓库目录内不支持链接或重解析点".into()),
+                    conflict: false,
+                    modified,
+                    cover: String::new(),
+                });
+                continue;
             }
+            let (count, error) = match groups(&m.path()) { Ok(count) => (count, None), Err(error) => (0, Some(error)) };
+            let (enabled, conflict) = if !active_exists {
+                (false, false)
+            } else {
+                let slot = safe_child(&a, &character, &mod_name)?;
+                match junction::inspect_active_slot(&slot, &r)? {
+                    ActiveSlot::Absent => (false, false),
+                    ActiveSlot::JunctionToRepo { canonical_target } => {
+                        let canon_mod = fs::canonicalize(m.path()).map_err(|e| e.to_string())?;
+                        if canonical_target == canon_mod { (true, false) } else { (false, true) }
+                    }
+                    ActiveSlot::DanglingJunctionToRepo | ActiveSlot::ForeignLink(_) | ActiveSlot::RealDir | ActiveSlot::OtherFile => (false, true),
+                }
+            };
+            let cover = find_pak_cover(&m.path());
+            output.push(PakEntry { character: character.clone(), name: mod_name, enabled, groups: count, error, conflict, modified, cover });
         }
     }
     let mut counts = BTreeMap::new();
     for e in &output { *counts.entry((e.character.to_lowercase(), e.name.to_lowercase())).or_insert(0usize) += 1; }
-    for e in &mut output { e.conflict = counts.get(&(e.character.to_lowercase(), e.name.to_lowercase())).copied().unwrap_or(0) > 1; }
-    output.sort_by(|a,b| (&a.character, &a.name, a.enabled).cmp(&(&b.character, &b.name, b.enabled))); Ok(output)
+    for e in &mut output {
+        if counts.get(&(e.character.to_lowercase(), e.name.to_lowercase())).copied().unwrap_or(0) > 1 {
+            e.conflict = true;
+        }
+    }
+    output.sort_by(|a, b| (&a.character, &a.name, a.enabled).cmp(&(&b.character, &b.name, b.enabled)));
+    Ok(output)
 }
 
 #[tauri::command]
-pub async fn pak_scan(active: String, disabled: String) -> Result<Vec<PakEntry>, String> {
-    tauri::async_runtime::spawn_blocking(move || pak_scan_blocking(active, disabled))
+pub async fn pak_scan(repo: String, active: String) -> Result<Vec<PakEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || pak_scan_blocking(repo, active))
         .await
         .map_err(|e| format!("扫描任务异常: {e}"))?
+}
+
+fn has_unmanaged_pak(dir: &Path) -> Result<bool, String> {
+    let meta = fs::symlink_metadata(dir).map_err(|e| format!("检查 PAK 目录失败: {e}"))?;
+    if is_link(&meta) { return Ok(false); }
+    if meta.is_file() { return Ok(dir.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("pak"))); }
+    if !meta.is_dir() { return Ok(false); }
+    for entry in fs::read_dir(dir).map_err(|e| format!("扫描 PAK 目录失败: {e}"))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if has_unmanaged_pak(&entry.path())? { return Ok(true); }
+    }
+    Ok(false)
+}
+
+/// 只读检查生效目录中的实体 PAK，跳过所有目录联接。
+#[tauri::command]
+pub async fn pak_has_unmanaged_pak(active: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        match fs::symlink_metadata(&active) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(format!("检查生效目录失败: {e}")),
+            Ok(meta) if is_link(&meta) || !meta.is_dir() => Err("生效目录不是普通文件夹".into()),
+            Ok(_) => has_unmanaged_pak(Path::new(&active)),
+        }
+    }).await.map_err(|e| format!("扫描任务异常: {e}"))?
+}
+
+/// 游戏生效目录中尚未纳管（非目录联接）的实体 Mod 文件夹。
+#[derive(Serialize)]
+pub struct UnmanagedPakEntry {
+    pub character: String,
+    pub name: String,
+    pub conflict_in_repo: bool,
+}
+
+/// 一键迁移生效目录旧版实体 Mod 到仓库的结果。
+#[derive(Serialize)]
+pub struct PakMigrationResult {
+    pub migrated: Vec<String>,
+    pub skipped: Vec<String>,
+}
+
+/// 列出游戏生效目录（Paks\MOD）中非目录联接的实体 Mod 文件夹。
+#[tauri::command]
+pub async fn pak_list_unmanaged(repo: String, active: String) -> Result<Vec<UnmanagedPakEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || pak_list_unmanaged_blocking(&repo, &active))
+        .await
+        .map_err(|e| format!("扫描未纳管 Mod 异常: {e}"))?
+}
+
+pub fn pak_list_unmanaged_blocking(repo: &str, active: &str) -> Result<Vec<UnmanagedPakEntry>, String> {
+    let _guard = PAK_LOCK.lock().map_err(|e| e.to_string())?;
+    let (r, a) = roots(repo, active)?;
+    if !a.exists() { return Ok(Vec::new()); }
+    let mut out = Vec::new();
+    for c in fs::read_dir(&a).map_err(|e| e.to_string())? {
+        let c = c.map_err(|e| e.to_string())?;
+        let cmeta = fs::symlink_metadata(c.path()).map_err(|e| e.to_string())?;
+        if is_link(&cmeta) || !cmeta.is_dir() { continue; }
+        let character = c.file_name().to_string_lossy().into_owned();
+        let mut children = fs::read_dir(c.path()).map_err(|e| e.to_string())?.peekable();
+        let has_role_files = fs::read_dir(c.path()).map_err(|e| e.to_string())?
+            .any(|entry| entry.ok().and_then(|e| fs::symlink_metadata(e.path()).ok()).is_some_and(|meta| meta.is_file() && !is_link(&meta)));
+        if children.peek().is_none() || has_role_files {
+            let conflict_in_repo = match segment(&character) {
+                Ok(name) => match fs::symlink_metadata(r.join(name)) {
+                    Ok(meta) if meta.is_dir() && !is_link(&meta) && !has_role_files => continue,
+                    Ok(meta) if meta.is_dir() && !is_link(&meta) => false,
+                    Ok(_) => true,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(e) => return Err(format!("检查仓库角色目录失败: {e}")),
+                },
+                Err(_) => true,
+            };
+            out.push(UnmanagedPakEntry { character: character.clone(), name: String::new(), conflict_in_repo });
+        }
+        for m in children {
+            let m = m.map_err(|e| e.to_string())?;
+            if let ActiveSlot::RealDir = junction::inspect_active_slot(&m.path(), &r)? {
+                let name = m.file_name().to_string_lossy().into_owned();
+                let conflict_in_repo = match safe_child(&r, &character, &name) {
+                    Ok(path) => match fs::symlink_metadata(path) {
+                        Ok(meta) => is_link(&meta) || !meta.is_dir(),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                        Err(e) => return Err(format!("检查仓库冲突失败: {e}")),
+                    },
+                    Err(_) => true,
+                };
+                out.push(UnmanagedPakEntry { character: character.clone(), name, conflict_in_repo });
+            }
+        }
+    }
+    out.sort_by(|x, y| (&x.character, &x.name).cmp(&(&y.character, &y.name)));
+    Ok(out)
+}
+
+/// 将游戏生效目录中的旧版实体 Mod 迁移到 Mod 仓库，并在原位创建 NTFS 目录联接保持启用。
+#[tauri::command]
+pub async fn pak_migrate_legacy(repo: String, active: String, selected: Vec<String>) -> Result<PakMigrationResult, String> {
+    tauri::async_runtime::spawn_blocking(move || pak_migrate_legacy_selected(&repo, &active, &selected))
+        .await
+        .map_err(|e| format!("迁移旧版 Mod 异常: {e}"))?
+}
+
+#[cfg(test)]
+pub fn pak_migrate_legacy_blocking(repo: &str, active: &str) -> Result<PakMigrationResult, String> {
+    let entries = pak_list_unmanaged_blocking(repo, active)?;
+    let selected: Vec<_> = entries.iter().map(|e| format!("{}/{}", e.character, e.name)).collect();
+    pak_migrate_legacy_selected(repo, active, &selected)
+}
+
+fn pak_migrate_legacy_selected(repo: &str, active: &str, selected: &[String]) -> Result<PakMigrationResult, String> {
+    let _guard = PAK_LOCK.lock().map_err(|e| e.to_string())?;
+    let (r, a) = roots(repo, active)?;
+    if !a.exists() { return Ok(PakMigrationResult { migrated: Vec::new(), skipped: Vec::new() }); }
+    junction::ensure_ntfs_volume(&a)?;
+
+    let mut result = PakMigrationResult { migrated: Vec::new(), skipped: Vec::new() };
+    let mut char_dirs = Vec::new();
+    for c in fs::read_dir(&a).map_err(|e| e.to_string())? {
+        let c = c.map_err(|e| e.to_string())?;
+        let cmeta = fs::symlink_metadata(c.path()).map_err(|e| e.to_string())?;
+        if is_link(&cmeta) || !cmeta.is_dir() { continue; }
+        char_dirs.push((c.file_name().to_string_lossy().into_owned(), c.path()));
+    }
+
+    for (character, active_char_dir) in char_dirs {
+        let Ok(char_seg) = segment(&character) else { continue };
+        let repo_char_dir = r.join(char_seg);
+        let empty_label = format!("{character}/");
+        if selected.contains(&empty_label) {
+            match migrate_character_files(&active_char_dir, &repo_char_dir) {
+                Ok(()) => result.migrated.push(empty_label),
+                Err(e) => result.skipped.push(format!("{empty_label}（{e}）")),
+            }
+        }
+        let mut mod_entries = Vec::new();
+        for m in fs::read_dir(&active_char_dir).map_err(|e| e.to_string())? {
+            let m = m.map_err(|e| e.to_string())?;
+            if let ActiveSlot::RealDir = junction::inspect_active_slot(&m.path(), &r)? {
+                mod_entries.push((m.file_name().to_string_lossy().into_owned(), m.path()));
+            }
+        }
+        // 旧角色封面保持原位，不在迁移期间移动或覆盖。
+
+        for (mod_name, src_mod) in mod_entries {
+            let label = format!("{character}/{mod_name}");
+            if !selected.contains(&label) { continue; }
+            let Ok(name_seg) = segment(&mod_name) else {
+                result.skipped.push(format!("{label}（目录名包含非法字符）"));
+                continue;
+            };
+            if contains_any_link(&src_mod)? {
+                result.skipped.push(format!("{label}（内部包含链接或重解析点）"));
+                continue;
+            }
+            let repo_mod = safe_child(&r, char_seg, name_seg)?;
+            match fs::symlink_metadata(&repo_mod) {
+                Ok(meta) if meta.is_dir() && !is_link(&meta) => {
+                    match merge_existing_mod(&src_mod, &repo_mod, &r, &a) {
+                        Ok(()) => result.migrated.push(label),
+                        Err(e) => result.skipped.push(format!("{label}（合并失败：{e}）")),
+                    }
+                    continue;
+                }
+                Ok(_) => {
+                    result.skipped.push(format!("{label}（仓库目标不是普通目录）"));
+                    continue;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(format!("检查仓库目录失败: {e}")),
+            }
+            fs::create_dir_all(&repo_char_dir).map_err(|e| format!("创建仓库角色目录失败: {e}"))?;
+            if let Err(e) = migrate_one_with_backup(&src_mod, &repo_mod, &a) {
+                result.skipped.push(format!("{label}（{e}）"));
+                continue;
+            }
+            result.migrated.push(label);
+        }
+    }
+    Ok(result)
+}
+
+// Copy role-level files without deleting originals or overwriting existing repository files.
+fn migrate_character_files(source: &Path, target: &Path) -> Result<(), String> {
+    match fs::create_dir(target) {
+        Ok(()) => (),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let meta = fs::symlink_metadata(target).map_err(|e| e.to_string())?;
+            if is_link(&meta) || !meta.is_dir() { return Err("仓库角色路径不是普通目录".into()); }
+        }
+        Err(e) => return Err(format!("创建仓库角色目录失败: {e}")),
+    }
+    let mut conflicts = Vec::new();
+    for entry in fs::read_dir(source).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let meta = fs::symlink_metadata(entry.path()).map_err(|e| e.to_string())?;
+        if is_link(&meta) || !meta.is_file() { continue; }
+        let dest = target.join(entry.file_name());
+        let mut out = match fs::OpenOptions::new().write(true).create_new(true).open(&dest) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                conflicts.push(entry.file_name().to_string_lossy().into_owned());
+                continue;
+            }
+            Err(e) => return Err(format!("创建目标文件失败: {e}")),
+        };
+        let mut input = fs::File::open(entry.path()).map_err(|e| e.to_string())?;
+        std::io::copy(&mut input, &mut out).map_err(|e| format!("复制角色文件失败，原文件保留: {e}"))?;
+        use std::io::Write;
+        out.flush().map_err(|e| format!("写入角色文件失败，原文件保留: {e}"))?;
+    }
+    if !conflicts.is_empty() { return Err(format!("仓库已有同名文件，未覆盖：{}；原文件保留", conflicts.join("、"))); }
+    Ok(())
+}
+
+// Build a merged copy without touching either original tree; active files take precedence.
+fn build_merged_copy(source: &Path, target: &Path, output: &Path) -> Result<(), String> {
+    fn overlay(src: &Path, dst: &Path) -> Result<(), String> {
+        for entry in fs::read_dir(src).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let path = entry.path();
+            let dest = dst.join(entry.file_name());
+            let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+            if is_link(&meta) { return Err(format!("源目录包含链接: {}", path.display())); }
+            match fs::symlink_metadata(&dest) {
+                Ok(existing) if is_link(&existing) => return Err(format!("仓库包含链接: {}", dest.display())),
+                Ok(existing) if meta.is_dir() && existing.is_dir() => overlay(&path, &dest)?,
+                Ok(existing) if meta.is_file() && existing.is_file() => { fs::copy(&path, &dest).map_err(|e| e.to_string())?; },
+                Ok(_) => return Err(format!("目录与文件类型冲突: {}", dest.display())),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && meta.is_dir() => {
+                    fs::create_dir(&dest).map_err(|e| e.to_string())?;
+                    overlay(&path, &dest)?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && meta.is_file() => { fs::copy(&path, &dest).map_err(|e| e.to_string())?; },
+                Err(e) => return Err(format!("无法合并文件: {e}")),
+            }
+        }
+        Ok(())
+    }
+    copy_tree(target, output)?;
+    overlay(source, output)?;
+    verify_copied_tree(source, output)?;
+    Ok(())
+}
+
+fn merge_existing_mod(source: &Path, target: &Path, repo_root: &Path, active_root: &Path) -> Result<(), String> {
+    // A sibling of the repository cannot be mistaken for a character or Mod.
+    let repo_parent = repo_root.parent().ok_or("无法确定仓库外备份位置")?;
+    let repo_backup_dir = tempfile::Builder::new().prefix(".pak-repo-backup-").tempdir_in(repo_parent)
+        .map_err(|e| format!("创建仓库备份目录失败: {e}"))?.keep();
+    let merged = repo_backup_dir.join("merged");
+    let repo_backup = repo_backup_dir.join("original");
+    build_merged_copy(source, target, &merged)?;
+    // Preserve the entire original target via an atomic same-volume rename.
+    fs::rename(target, &repo_backup).map_err(|e| format!("备份原仓库失败: {e}"))?;
+    if let Err(e) = fs::rename(&merged, target) {
+        return match fs::rename(&repo_backup, target) {
+            Ok(()) => Err(format!("保存合并副本失败，仓库已恢复: {e}")),
+            Err(restore) => Err(format!("保存合并副本失败: {e}；仓库恢复失败: {restore}；备份: {}", repo_backup.display())),
+        };
+    }
+    activate_verified_copy(source, target, repo_root, active_root)
+        .map_err(|e| format!("{e}；原仓库备份: {}", repo_backup.display()))
+}
+
+// 复制并双向校验后，先将源目录移到游戏 MOD 目录之外；始终保留备份。
+fn migrate_one_with_backup(source: &Path, target: &Path, active_root: &Path) -> Result<(), String> {
+    let target_parent = target.parent().ok_or("仓库路径无父目录")?;
+    let staging = tempfile::Builder::new().prefix(".pak-migrate-").tempdir_in(target_parent)
+        .map_err(|e| format!("无法创建仓库暂存目录: {e}"))?;
+    let copy = staging.path().join("content");
+    copy_tree(source, &copy)?;
+    verify_copied_tree(source, &copy)?;
+    verify_copied_tree(&copy, source)?;
+    if fs::symlink_metadata(target).is_ok() { return Err("仓库目标已存在，未覆盖".into()); }
+    fs::rename(&copy, target).map_err(|e| format!("无法保存仓库副本: {e}"))?;
+    if let Err(e) = verify_copied_tree(source, target).and_then(|()| verify_copied_tree(target, source)) {
+        return Err(format!("源文件发生变化或校验失败，原文件保留；仓库副本位于 {}: {e}", target.display()));
+    }
+    let repo_root = target.parent().and_then(Path::parent).ok_or("无法确定仓库根目录")?;
+    activate_verified_copy(source, target, repo_root, active_root)
+}
+
+// The saved original is deliberately retained if any step cannot be verified.
+fn activate_verified_copy(source: &Path, target: &Path, repo_root: &Path, active_root: &Path) -> Result<(), String> {
+    verify_copied_tree(source, target)?;
+    let backup_parent = active_root.parent().and_then(Path::parent).ok_or("无法确定暂存位置")?;
+    let staging = tempfile::Builder::new().prefix(".pak-legacy-backup-").tempdir_in(backup_parent)
+        .map_err(|e| format!("创建暂存目录失败，原目录保留: {e}"))?.keep();
+    let original = staging.join("original");
+    fs::rename(source, &original).map_err(|e| format!("暂存原目录失败: {e}"))?;
+    // Recheck after the rename to catch changes made during the initial copy.
+    if let Err(e) = verify_copied_tree(&original, target) {
+        return match fs::rename(&original, source) {
+            Ok(()) => Err(format!("暂存后校验失败，原目录已恢复: {e}")),
+            Err(restore) => Err(format!("暂存后校验失败: {e}；恢复失败: {restore}；原目录位于 {}", original.display())),
+        };
+    }
+    if let Err(e) = junction::create_junction(source, target) {
+        return match fs::rename(&original, source) {
+            Ok(()) => Err(format!("创建联接失败，原目录已恢复: {e}")),
+            Err(restore) => Err(format!("创建联接失败: {e}；恢复失败: {restore}；原目录位于 {}", original.display())),
+        };
+    }
+    let verified = match (fs::canonicalize(repo_root), fs::canonicalize(target)) {
+        (Ok(repo), Ok(expected)) => match junction::inspect_active_slot(source, &repo) {
+            Ok(ActiveSlot::JunctionToRepo { canonical_target }) if canonical_target == expected => verify_copied_tree(&original, source),
+            _ => Err("无法确认联接指向预期仓库目录".into()),
+        },
+        _ => Err("无法解析仓库目录或目标路径".into()),
+    };
+    if let Err(e) = verified {
+        return Err(format!("联接验证失败: {e}；原目录保留于 {}，请勿删除", original.display()));
+    }
+    // Do not discard the only original if the tree contains links or changed during verification.
+    if contains_any_link(&original)? { return Err(format!("暂存目录出现链接，已停止清理；原目录: {}", original.display())); }
+    fs::remove_dir_all(&original).map_err(|e| format!("联接已创建，但暂存清理未完成: {e}；剩余文件: {}", original.display()))?;
+    fs::remove_dir(&staging).map_err(|e| format!("联接已创建，原件已清理，但空暂存目录清理失败: {e}；目录: {}", staging.display()))?;
+    Ok(())
 }
 
 fn extract_pak_zip(source: &Path, target: &Path) -> Result<(), String> {
@@ -465,28 +1179,30 @@ fn extract_pak_archive(source: &Path, target: &Path) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn pak_import(active: String, disabled: String, source: String, character: String, name: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || pak_import_blocking(active, disabled, source, character, name))
+pub async fn pak_import(repo: String, active: String, source: String, character: String, name: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || pak_import_blocking(repo, active, source, character, name))
         .await
         .map_err(|e| format!("导入任务异常: {e}"))?
 }
 
-/// 在临时目录完成解压/复制与三件套校验，再获取 PAK_LOCK 落盘，避免长耗时解压阻塞其他操作。
-pub(crate) fn pak_import_blocking(active: String, disabled: String, source: String, character: String, name: String) -> Result<(), String> {
-    let (a, b) = roots(&active, &disabled)?;
+/// 在临时目录完成解压/复制与三件套校验，再落盘到 Mod 仓库并创建目录联接启用。
+pub(crate) fn pak_import_blocking(repo: String, active: String, source: String, character: String, name: String) -> Result<(), String> {
+    let (r, a) = roots(&repo, &active)?;
+    junction::ensure_ntfs_volume(&a)?;
     let source_meta = fs::symlink_metadata(&source).map_err(|e| e.to_string())?;
     if is_link(&source_meta) { return Err("导入源不支持链接或重解析点".into()); }
     let source = fs::canonicalize(source).map_err(|e| e.to_string())?;
-    if source.starts_with(&a) || source.starts_with(&b) || a.starts_with(&source) || b.starts_with(&source) { return Err("请选择管理目录之外的 Mod 文件夹或压缩包".into()); }
+    if source.starts_with(&r) || source.starts_with(&a) || r.starts_with(&source) || a.starts_with(&source) { return Err("请选择管理目录之外的 Mod 文件夹或压缩包".into()); }
     let ext = source.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     let is_archive = source.is_file() && ["zip", "7z", "rar"].contains(&ext.as_str());
     if !source.is_dir() && !is_archive { return Err("仅支持已解压的文件夹或 zip / 7z / rar 压缩包".into()); }
     if !is_archive { groups(&source)?; }
     {
         let _guard = PAK_LOCK.lock().map_err(|e| e.to_string())?;
-        let target = safe_child(&a, &character, &name)?;
-        let other = safe_child(&b, &character, &name)?;
-        if target.exists() || other.exists() { return Err("已存在同名 Mod，未覆盖".into()); }
+        let target = safe_child(&r, &character, &name)?;
+        let link = safe_child(&a, &character, &name)?;
+        if fs::symlink_metadata(&target).is_ok() { return Err("Mod 仓库中已存在同名 Mod，未覆盖".into()); }
+        if fs::symlink_metadata(&link).is_ok() { return Err("游戏生效目录中已存在同名项，请先处理冲突".into()); }
     }
     let staging = tempfile::Builder::new().prefix("emm-pak-import-").tempdir().map_err(|e| format!("创建临时目录失败: {e}"))?;
     let copied = staging.path().join("content");
@@ -497,17 +1213,23 @@ pub(crate) fn pak_import_blocking(active: String, disabled: String, source: Stri
     groups(&copied)?;
 
     let _guard = PAK_LOCK.lock().map_err(|e| e.to_string())?;
-    let (a, b) = roots(&active, &disabled)?;
-    let target = safe_child(&a, &character, &name)?;
-    let other = safe_child(&b, &character, &name)?;
-    if target.exists() || other.exists() { return Err("目标已存在，未覆盖".into()); }
+    let (r, a) = roots(&repo, &active)?;
+    let target = safe_child(&r, &character, &name)?;
+    let link = safe_child(&a, &character, &name)?;
+    if fs::symlink_metadata(&target).is_ok() { return Err("目标已存在，未覆盖".into()); }
+    if fs::symlink_metadata(&link).is_ok() { return Err("游戏生效目录存在同名冲突，未导入".into()); }
     let parent = target.parent().ok_or("无效目标目录")?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     match fs::rename(&copied, &target) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => move_cross_volume(&copied, &target),
-        Err(e) => Err(format!("完成导入失败: {e}")),
+        Ok(()) => (),
+        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => move_cross_volume(&copied, &target)?,
+        Err(e) => return Err(format!("完成导入失败: {e}")),
     }
+    if let Err(err) = junction::create_junction(&link, &target) {
+        cleanup_empty_active_char_dir(&a, &character);
+        return Err(format!("Mod 已导入仓库，但创建启用联接失败；为保护数据，已保留仓库文件 {}：{err}", target.display()));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -520,11 +1242,11 @@ mod tests {
         let a = tmp.path().join("active"); let b = tmp.path().join("disabled");
         fs::create_dir(&a)?; fs::create_dir(&b)?;
         let image = tmp.path().join("image.png"); fs::write(&image, b"test image")?;
-        let active = a.to_string_lossy().into_owned(); let disabled = b.to_string_lossy().into_owned();
-        pak_set_character_cover(active.clone(), disabled.clone(), "role".into(), image.to_string_lossy().into_owned())?;
-        assert_eq!(fs::read(a.join("role/_cover.png"))?, b"test image");
-        assert!(!b.join("role").exists());
-        assert_eq!(pak_character_covers(active, disabled)?.get("role").map(String::as_str), Some("_cover.png"));
+        let repo = b.to_string_lossy().into_owned();
+        pak_set_character_cover(repo.clone(), "role".into(), image.to_string_lossy().into_owned())?;
+        assert_eq!(fs::read(b.join("role/_cover.png"))?, b"test image");
+        assert!(!a.join("role").exists());
+        assert_eq!(pak_character_covers(repo)?.get("role").map(String::as_str), Some("_cover.png"));
         Ok(())
     }
 
@@ -539,11 +1261,11 @@ mod tests {
         fs::write(source.join("manifest.json"), r#"[{"name":"new","cover":"_cover.webp"},{"name":"existing","cover":"_cover.webp"},{"name":"disabled","cover":"_cover.webp"}]"#)?;
         fs::create_dir(active.join("existing"))?; fs::write(active.join("existing/_cover.jpg"), b"user")?;
         fs::create_dir(disabled.join("disabled"))?;
-        initialize_default_characters(&active, &disabled, &source)?;
+        initialize_default_characters(&active, &source)?;
         assert_eq!(fs::read(active.join("new/_cover.webp"))?, b"default");
         assert_eq!(fs::read(active.join("existing/_cover.jpg"))?, b"user");
         assert!(!active.join("existing/_cover.webp").exists());
-        assert!(!active.join("disabled").exists());
+        assert!(active.join("disabled").exists());
         for (name, expected) in [("png", "_cover.png"), ("webp", "_cover.webp"), ("jpg", "_cover.jpg")] {
             let folder = tmp.path().join(name); fs::create_dir(&folder)?; fs::write(folder.join(expected), b"image")?;
             assert_eq!(character_cover_name(&folder).as_deref(), Some(expected));
@@ -562,13 +1284,13 @@ mod tests {
         fs::write(active.join("not-a-folder"), "x")?;
         let a = active.to_string_lossy().into_owned();
         let b = disabled.to_string_lossy().into_owned();
-        let names = pak_list_characters(a.clone(), b.clone())?;
+        let names = pak_list_characters(b.clone())?;
         assert_eq!(names.len(), 2);
         assert!(names.contains(&"共同".to_string()));
         assert!(names.contains(&"停用角色".to_string()));
-        pak_add_character(a.clone(), b.clone(), "新角色".into())?;
-        assert!(active.join("新角色").is_dir());
-        assert!(pak_add_character(a, b, "停用角色".into()).is_err());
+        pak_add_character(b.clone(), "新角色".into())?;
+        assert!(disabled.join("新角色").is_dir());
+        assert!(pak_add_character(b, "停用角色".into()).is_err());
         Ok(())
     }
 
@@ -598,17 +1320,17 @@ mod tests {
         let entries = [entry("missing"), entry("move"), entry("conflict"), entry("later")];
         let a_root = fs::canonicalize(&a)?;
         let b_root = fs::canonicalize(&b)?;
-        let check = check_pak_entries(&a_root, &b_root, &entries)?;
+        let check = check_pak_entries(&b_root, &a_root, &entries)?;
         assert_eq!(check.missing, vec!["role/missing"]);
         assert_eq!(check.conflicts, vec!["role/conflict"]);
-        let result = apply_pak_entries(&a_root, &b_root, &entries, &[]);
+        let result = apply_pak_entries(&b_root, &a_root, &entries, &[]);
         assert_eq!(result.moved, 1);
         assert_eq!(result.missing, vec!["role/missing"]);
         assert!(result.error.as_deref().is_some_and(|e| e.contains("conflict")));
         assert!(a.join("role/move").is_dir());
         assert!(b.join("role/later").is_dir());
         assert!(a.join("role/unlisted").is_dir());
-        let confirmed = apply_pak_entries(&a_root, &b_root, &entries, &check.conflicts);
+        let confirmed = apply_pak_entries(&b_root, &a_root, &entries, &check.conflicts);
         assert!(confirmed.error.is_none());
         assert_eq!(confirmed.moved, 1);
         assert!(a.join("role/later").is_dir());
@@ -621,14 +1343,143 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let a = tmp.path().join("active");
         let b = tmp.path().join("disabled");
-        fs::create_dir_all(a.join("role/broken"))?;
-        fs::create_dir_all(a.join("role/later"))?;
-        fs::create_dir_all(&b)?;
-        let entry = |name: &str| crate::config::PakPresetEntry { character: "role".into(), name: name.into(), enabled: false };
-        let result = apply_pak_entries(&fs::canonicalize(&a)?, &fs::canonicalize(&b)?, &[entry("broken"), entry("later")], &[]);
+        fs::create_dir_all(b.join("role/broken"))?;
+        fs::create_dir_all(b.join("role/later"))?;
+        fs::create_dir_all(&a)?;
+        let entry = |name: &str| crate::config::PakPresetEntry { character: "role".into(), name: name.into(), enabled: true };
+        let result = apply_pak_entries(&fs::canonicalize(&b)?, &fs::canonicalize(&a)?, &[entry("broken"), entry("later")], &[]);
         assert_eq!(result.moved, 0);
         assert!(result.error.is_some());
-        assert!(a.join("role/later").is_dir());
+        assert!(b.join("role/later").is_dir());
+        assert!(!a.join("role/later").exists());
+        Ok(())
+    }
+    #[test]
+    fn unmanaged_pak_detection_ignores_non_pak_files() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let folder = tmp.path().join("role/mod");
+        fs::create_dir_all(&folder)?;
+        fs::write(folder.join("readme.txt"), b"text")?;
+        assert!(!has_unmanaged_pak(tmp.path())?);
+        fs::write(folder.join("test.PAK"), b"pak")?;
+        assert!(has_unmanaged_pak(tmp.path())?);
+        Ok(())
+    }
+    #[test]
+    fn migration_lists_directories_without_pak() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let active = tmp.path().join("active");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(active.join("role/empty"))?;
+        fs::create_dir_all(&repo)?;
+        fs::write(active.join("root.pak"), b"untouched")?;
+        let entries = pak_list_unmanaged_blocking(&repo.to_string_lossy(), &active.to_string_lossy())?;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "empty");
+        assert_eq!(fs::read(active.join("root.pak"))?, b"untouched");
+        Ok(())
+    }
+    #[test]
+    fn migration_includes_empty_character_directories() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let active = tmp.path().join("active");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(active.join("empty"))?;
+        fs::create_dir_all(active.join("existing"))?;
+        fs::create_dir_all(repo.join("existing"))?;
+        fs::write(active.join("root.pak"), b"unchanged")?;
+        let entries = pak_list_unmanaged_blocking(&repo.to_string_lossy(), &active.to_string_lossy())?;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].character, "empty");
+        assert!(entries[0].name.is_empty());
+        let result = pak_migrate_legacy_blocking(&repo.to_string_lossy(), &active.to_string_lossy())?;
+        assert_eq!(result.migrated, vec!["empty/"]);
+        assert!(repo.join("empty").is_dir());
+        assert!(active.join("empty").is_dir());
+        assert_eq!(fs::read(active.join("root.pak"))?, b"unchanged");
+        assert!(pak_list_unmanaged_blocking(&repo.to_string_lossy(), &active.to_string_lossy())?.is_empty());
+        Ok(())
+    }
+    #[test]
+    fn migration_copies_role_cover_without_mods() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let active = tmp.path().join("active");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(active.join("role"))?;
+        fs::create_dir_all(&repo)?;
+        fs::write(active.join("role/cover.png"), b"image")?;
+        let entries = pak_list_unmanaged_blocking(&repo.to_string_lossy(), &active.to_string_lossy())?;
+        assert!(entries.iter().any(|e| e.character == "role" && e.name.is_empty()));
+        let result = pak_migrate_legacy_blocking(&repo.to_string_lossy(), &active.to_string_lossy())?;
+        assert_eq!(result.migrated, vec!["role/"]);
+        assert_eq!(fs::read(repo.join("role/cover.png"))?, b"image");
+        assert_eq!(fs::read(active.join("role/cover.png"))?, b"image");
+        Ok(())
+    }
+    #[test]
+    fn merge_overwrites_conflicting_file_and_preserves_backups() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let source = tmp.path().join("paks/mod/role/name");
+        let target = tmp.path().join("repo/role/name");
+        fs::create_dir_all(source.join("nested"))?;
+        fs::create_dir_all(target.join("nested"))?;
+        fs::write(source.join("nested/same.pak"), b"original")?;
+        fs::write(target.join("nested/same.pak"), b"existing")?;
+        fs::write(source.join("nested/extra.txt"), b"extra")?;
+        merge_existing_mod(&source, &target, &tmp.path().join("repo"), &tmp.path().join("paks/mod"))?;
+        assert_eq!(fs::read(target.join("nested/same.pak"))?, b"original");
+        assert_eq!(fs::read(target.join("nested/extra.txt"))?, b"extra");
+        assert_eq!(fs::read(source.join("nested/same.pak"))?, b"original");
+        let backups: Vec<_> = fs::read_dir(tmp.path())?.filter_map(Result::ok).collect();
+        assert!(backups.iter().any(|entry| entry.file_name().to_string_lossy().starts_with(".pak-repo-backup-") && fs::read(entry.path().join("original/nested/same.pak")).ok().as_deref() == Some(b"existing")));
+        assert!(!backups.iter().any(|entry| entry.file_name().to_string_lossy().starts_with(".pak-legacy-backup-")));
+        Ok(())
+    }
+    #[test]
+    fn migration_preserves_backup_and_skips_conflicts() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let repo = tmp.path().join("repo");
+        let active = tmp.path().join("paks/active");
+        for name in ["migrate", "conflict"] {
+            let dir = active.join("role").join(name);
+            fs::create_dir_all(&dir)?;
+            fs::write(dir.join("mod.pak"), name.as_bytes())?;
+        }
+        fs::create_dir_all(repo.join("role/conflict"))?;
+        fs::write(repo.join("role/conflict/keep"), b"keep")?;
+        let result = pak_migrate_legacy_blocking(&repo.to_string_lossy(), &active.to_string_lossy())?;
+        assert_eq!(result.migrated.len(), 2);
+        assert!(result.skipped.is_empty());
+        assert_eq!(fs::read(active.join("role/migrate/mod.pak"))?, b"migrate");
+        assert_eq!(fs::read(repo.join("role/migrate/mod.pak"))?, b"migrate");
+        assert_eq!(fs::read(active.join("role/conflict/mod.pak"))?, b"conflict");
+        assert_eq!(fs::read(repo.join("role/conflict/keep"))?, b"keep");
+        let backups: Vec<_> = fs::read_dir(tmp.path())?.filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(".pak-legacy-backup-"))
+            .collect();
+        assert!(backups.is_empty());
+        let again = pak_migrate_legacy_blocking(&repo.to_string_lossy(), &active.to_string_lossy())?;
+        assert!(again.migrated.is_empty());
+        Ok(())
+    }
+    #[test]
+    fn preset_enables_multiple_entries_when_active_root_is_missing() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let repo = tmp.path().join("repo");
+        let active = fs::canonicalize(tmp.path())?.join("active");
+        for name in ["first", "second"] {
+            let dir = repo.join("role").join(name);
+            fs::create_dir_all(&dir)?;
+            for ext in ["pak", "ucas", "utoc"] { fs::write(dir.join(format!("mod.{ext}")), b"content")?; }
+        }
+        let entries: Vec<_> = ["first", "second"].iter().map(|name| crate::config::PakPresetEntry { character: "role".into(), name: (*name).into(), enabled: true }).collect();
+        let result = apply_pak_entries(&fs::canonicalize(&repo)?, &active, &entries, &[]);
+        assert!(result.error.is_none(), "{:?}", result.error);
+        assert_eq!(result.moved, 2);
+        for name in ["first", "second"] {
+            assert!(repo.join("role").join(name).join("mod.pak").exists());
+            assert!(active.join("role").join(name).join("mod.pak").exists());
+        }
         Ok(())
     }
     #[test]
@@ -715,11 +1566,11 @@ mod tests {
         for ext in ["pak", "ucas", "utoc"] { fs::write(dir.join(format!("test.{ext}")), b"test")?; }
         let a = active.to_string_lossy().into_owned();
         let b = disabled.to_string_lossy().into_owned();
-        save_market_cover(&a, &b, "角色", "模组", b"cover", "jpg")?;
+        save_market_cover(&a, "角色", "模组", b"cover", "jpg")?;
         assert_eq!(pak_scan_blocking(a.clone(), b.clone())?[0].cover, "_cover.jpg");
         fs::create_dir(dir.join("nested"))?;
         fs::write(dir.join("nested/preview.png"), b"existing")?;
-        save_market_cover(&a, &b, "角色", "模组", b"replacement", "jpg")?;
+        save_market_cover(&a, "角色", "模组", b"replacement", "jpg")?;
         assert_eq!(fs::read(dir.join("_cover.jpg"))?, b"cover");
         assert_eq!(pak_scan_blocking(a, b)?[0].cover, "nested/preview.png");
         Ok(())
@@ -737,7 +1588,7 @@ mod tests {
         fs::write(active.join("角色/模组/内层/preview.png"), b"nested")?;
         let a = active.to_string_lossy().into_owned();
         let d = disabled.to_string_lossy().into_owned();
-        let save = |enabled, data: &str| pak_save_cover(a.clone(), d.clone(), "角色".into(), "模组".into(), enabled, data.into());
+        let save = |_enabled, data: &str| pak_save_cover(a.clone(), "角色".into(), "模组".into(), data.into());
         assert_eq!(pak_scan_blocking(a.clone(), d.clone())?[0].cover, "内层/preview.png");
         assert!(save(true, "bm90IGFuIGltYWdl").is_err());
         save(true, "iVBORw0KGgo=")?;
@@ -750,8 +1601,8 @@ mod tests {
         assert_eq!(entry.cover, "preview.png");
         save(false, "iVBORw0KGgo=")?;
         fs::create_dir_all(active.join("角色/模组"))?;
-        assert!(save(false, "iVBORw0KGgoBAg==").is_err());
-        assert_eq!(fs::read(disabled.join("角色/模组/preview.png"))?, b"\x89PNG\r\n\x1a\n");
+        save(false, "iVBORw0KGgoBAg==")?;
+        assert_eq!(fs::read(active.join("角色/模组/preview.png"))?, b"\x89PNG\r\n\x1a\n\x01\x02");
         Ok(())
     }
     #[test]
@@ -774,8 +1625,8 @@ mod tests {
         fs::create_dir_all(a.join("角色/模组"))?; fs::create_dir_all(b.join("角色/模组"))?;
         fs::write(a.join("角色/模组/keep"), b"keep")?;
         let active = a.to_string_lossy().into_owned(); let disabled = b.to_string_lossy().into_owned();
-        assert!(pak_delete(active.clone(), disabled.clone(), "角色".into(), "模组".into(), true).is_err());
-        assert!(pak_delete(active.clone(), disabled, "../角色".into(), "模组".into(), true).is_err());
+        assert!(pak_delete(active.clone(), disabled.clone(), "角色".into(), "模组".into()).is_err());
+        assert!(pak_delete(active.clone(), disabled, "../角色".into(), "模组".into()).is_err());
         assert!(a.join("角色/模组/keep").exists());
         assert!(b.join("角色/模组").exists());
         Ok(())
@@ -810,9 +1661,10 @@ mod tests {
         assert_eq!(pak_scan_blocking(a.clone(), d.clone())?.len(), 1);
         assert!(pak_import_blocking(a.clone(), d.clone(), s, "角色".into(), "模组".into()).is_err());
         pak_toggle(a.clone(), d.clone(), "角色".into(), "模组".into(), false)?;
-        assert!(disabled.join("角色/模组/test.pak").exists());
-        pak_toggle(a, d, "角色".into(), "模组".into(), true)?;
         assert!(active.join("角色/模组/test.pak").exists());
+        assert!(!disabled.join("角色/模组").exists());
+        pak_toggle(a, d, "角色".into(), "模组".into(), true)?;
+        assert!(disabled.join("角色/模组/test.pak").exists());
         Ok(())
     }
     #[test]
@@ -866,7 +1718,7 @@ mod tests {
         }
         let incomplete = a.join("角色").join("不完整"); fs::create_dir_all(&incomplete)?; fs::write(incomplete.join("test.pak"), "x")?;
         let entries = pak_scan_blocking(a.to_string_lossy().to_string(), b.to_string_lossy().to_string())?;
-        assert_eq!(entries.iter().filter(|e| e.conflict).count(), 2);
+        assert_eq!(entries.iter().filter(|e| e.conflict).count(), 1);
         assert!(entries.iter().any(|e| e.name == "不完整" && e.error.is_some()));
         Ok(())
     }
@@ -879,38 +1731,28 @@ mod tests {
     }
 }
 
-/// 检查异环 Mod 在指定目录中存在，且两侧不存在同名冲突。
-pub fn validate_pak_entry(active: &str, disabled: &str, character: &str, name: &str, enabled: bool) -> Result<(), String> {
+/// 检查异环 Mod 在仓库目录中存在且为普通目录。
+pub fn validate_pak_entry(repo: &str, character: &str, name: &str) -> Result<(), String> {
     let _guard = PAK_LOCK.lock().map_err(|e| format!("管理锁不可用: {e}"))?;
-    let (a, b) = roots(active, disabled)?;
-    let (root, other) = if enabled { (&a, &b) } else { (&b, &a) };
-    let target = safe_child(root, character, name)?;
-    let other = safe_child(other, character, name)?;
-    match fs::symlink_metadata(other) {
-        Ok(_) => return Err("两个目录存在同名 Mod，请先处理冲突".into()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-        Err(e) => return Err(format!("无法检查另一目录: {e}")),
-    }
+    let r = repo_only(repo)?;
+    let target = safe_child(&r, character, name)?;
     let meta = fs::symlink_metadata(target).map_err(|e| format!("读取 Mod 目录失败: {e}"))?;
     if !meta.is_dir() || is_link(&meta) { return Err("Mod 不是普通目录".into()); }
     Ok(())
 }
 
-/// 保存异环 Mod 预览图，按当前生效状态选择目录。
+/// 保存异环 Mod 预览图到 Mod 仓库目录。
 #[tauri::command]
-pub fn pak_save_cover(active: String, disabled: String, character: String, name: String, enabled: bool, base64_data: String) -> Result<(), String> {
+pub fn pak_save_cover(repo: String, character: String, name: String, base64_data: String) -> Result<(), String> {
     use std::io::Write;
     const MAX_BYTES: usize = 20 * 1024 * 1024;
     if base64_data.len() > MAX_BYTES.div_ceil(3) * 4 { return Err("图片超过 20 MiB".into()); }
     let bytes = crate::base64_decode(&base64_data)?;
     if bytes.is_empty() || bytes.len() > MAX_BYTES { return Err("图片为空或超过 20 MiB".into()); }
     if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") { return Err("预览图必须是 PNG 格式".into()); }
-    validate_pak_entry(&active, &disabled, &character, &name, enabled)?;
     let _guard = PAK_LOCK.lock().map_err(|e| e.to_string())?;
-    let (a, b) = roots(&active, &disabled)?;
-    let dir = safe_child(if enabled { &a } else { &b }, &character, &name)?;
-    let other = safe_child(if enabled { &b } else { &a }, &character, &name)?;
-    match fs::symlink_metadata(other) { Ok(_) => return Err("两个目录存在同名 Mod".into()), Err(e) if e.kind() == std::io::ErrorKind::NotFound => (), Err(e) => return Err(e.to_string()) }
+    let r = repo_only(&repo)?;
+    let dir = safe_child(&r, &character, &name)?;
     let meta = fs::symlink_metadata(&dir).map_err(|e| e.to_string())?;
     if !meta.is_dir() || is_link(&meta) { return Err("Mod 不是普通目录".into()); }
     let target = dir.join("preview.png");
@@ -959,30 +1801,43 @@ pub fn guess_character(candidates: &[String], file_stem: &str) -> String {
     scored.into_iter().min_by_key(|(rank, len, _)| (*rank, std::cmp::Reverse(*len))).map(|(_, _, name)| name.clone()).unwrap_or_default()
 }
 
-/// 在文件管理器中打开当前所在的 Mod 文件夹。
+/// 在文件管理器中打开 Mod 仓库中的 Mod 文件夹。
 #[tauri::command]
-pub fn pak_open_folder(active: String, disabled: String, character: String, name: String, enabled: bool) -> Result<(), String> {
-    validate_pak_entry(&active, &disabled, &character, &name, enabled)?;
-    let (a, b) = roots(&active, &disabled)?;
-    let target = safe_child(if enabled { &a } else { &b }, &character, &name)?;
+pub fn pak_open_folder(repo: String, character: String, name: String) -> Result<(), String> {
+    validate_pak_entry(&repo, &character, &name)?;
+    let r = repo_only(&repo)?;
+    let target = safe_child(&r, &character, &name)?;
     tauri_plugin_opener::open_path(&target, None::<&str>).map_err(|e| format!("打开 Mod 文件夹失败: {e}"))
 }
 
-/// 将指定状态下的 Mod 文件夹移入系统回收站，不清理关联配置。
+/// 删除 Mod：先安全解除生效目录的 NTFS 目录联接，再将仓库目录移入系统回收站。
 #[tauri::command]
-pub fn pak_delete(active: String, disabled: String, character: String, name: String, enabled: bool) -> Result<(), String> {
+pub fn pak_delete(repo: String, active: String, character: String, name: String) -> Result<(), String> {
     let _guard = PAK_LOCK.lock().map_err(|e| format!("管理锁不可用: {e}"))?;
-    let (a, b) = roots(&active, &disabled)?;
-    let (root, other) = if enabled { (&a, &b) } else { (&b, &a) };
-    let target = safe_child(root, &character, &name)?;
-    let counterpart = safe_child(other, &character, &name)?;
-    match fs::symlink_metadata(&counterpart) {
-        Ok(_) => return Err("两个目录存在同名 Mod，请先处理冲突；未删除任何文件".into()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-        Err(e) => return Err(format!("无法检查另一目录: {e}")),
-    }
+    let (r, a) = roots(&repo, &active)?;
+    let target = safe_child(&r, &character, &name)?;
     let meta = fs::symlink_metadata(&target).map_err(|e| format!("读取 Mod 目录失败: {e}"))?;
     if is_link(&meta) || !meta.is_dir() { return Err("目标不是普通目录或包含重解析点，未删除".into()); }
+
+    if a.exists() {
+        let slot = safe_child(&a, &character, &name)?;
+        match junction::inspect_active_slot(&slot, &r)? {
+            ActiveSlot::Absent => (),
+            ActiveSlot::JunctionToRepo { canonical_target } => {
+                let canon_target = fs::canonicalize(&target).map_err(|e| e.to_string())?;
+                if canonical_target != canon_target {
+                    return Err("生效目录中的联接指向仓库内其他目录，未删除任何文件".into());
+                }
+                junction::remove_junction(&slot, &r)?;
+                cleanup_empty_active_char_dir(&a, &character);
+            }
+            ActiveSlot::DanglingJunctionToRepo => return Err("生效目录中的联接目标不存在，无法确认归属；未删除任何文件".into()),
+            ActiveSlot::RealDir => return Err("游戏生效目录中存在同名实体 Mod，请先迁移或手动处理；未删除任何文件".into()),
+            ActiveSlot::ForeignLink(reason) => return Err(format!("生效目录中存在非本管理器创建的链接（{reason}）；未删除任何文件")),
+            ActiveSlot::OtherFile => return Err("游戏生效目录中存在同名文件冲突；未删除任何文件".into()),
+        }
+    }
+
     trash::delete(&target).map_err(|e| format!("移入回收站失败，未执行永久删除: {e}"))?;
     Ok(())
 }
@@ -1022,11 +1877,15 @@ fn verify_copied_tree(source: &Path, target: &Path) -> Result<(), String> {
 }
 
 fn move_cross_volume(src: &Path, dst: &Path) -> Result<(), String> {
+    move_cross_volume_dir(src, dst, true)
+}
+
+fn move_cross_volume_dir(src: &Path, dst: &Path, verify_pak_groups: bool) -> Result<(), String> {
     let parent = dst.parent().ok_or("无效目标目录")?;
     let staging = tempfile::Builder::new().prefix(".pak-move-").tempdir_in(parent).map_err(|e| format!("创建暂存目录失败: {e}"))?;
     let copied = staging.path().join("content");
     copy_tree(src, &copied)?;
-    groups(&copied)?;
+    if verify_pak_groups { groups(&copied)?; }
     verify_copied_tree(src, &copied)?;
     if dst.exists() { return Err("目标目录已存在，未覆盖；源文件保留".into()); }
     fs::rename(&copied, dst).map_err(|e| format!("完成复制失败，源文件保留: {e}"))?;
@@ -1053,18 +1912,18 @@ fn character_cover_name(dir: &Path) -> Option<String> {
 }
 
 #[derive(serde::Deserialize)]
-struct DefaultPakCharacter { name: String, cover: Option<String> }
+struct DefaultPakCharacter {
+    name: String,
+    cover: Option<String>,
+}
 
-fn initialize_default_characters(active: &Path, disabled: &Path, source: &Path) -> Result<(), String> {
+fn initialize_default_characters(repo: &Path, source: &Path) -> Result<(), String> {
     use std::io::Write;
     let manifest = fs::read(source.join("manifest.json")).map_err(|e| format!("读取默认角色清单失败: {e}"))?;
     let characters: Vec<DefaultPakCharacter> = serde_json::from_slice(&manifest).map_err(|e| format!("默认角色清单无效: {e}"))?;
     for item in characters {
         let name = segment(&item.name)?;
-        let target = active.join(name);
-        let other = disabled.join(name);
-        // Preserve disabled-only characters rather than creating a duplicate folder.
-        if !target.exists() && other.exists() { continue; }
+        let target = repo.join(name);
         match fs::symlink_metadata(&target) {
             Ok(meta) if meta.is_dir() && !is_link(&meta) => (),
             Ok(_) => return Err(format!("角色路径不是普通目录: {}", target.display())),
@@ -1085,23 +1944,23 @@ fn initialize_default_characters(active: &Path, disabled: &Path, source: &Path) 
     Ok(())
 }
 
-/// 仅首次初始化一组路径；不覆盖用户已有目录或任何封面。
+/// 仅首次在 Mod 仓库初始化默认角色；不覆盖用户已有目录或任何封面。
 #[tauri::command]
-pub fn pak_initialize_characters(app: tauri::AppHandle, active: String, disabled: String) -> Result<(), String> {
+pub fn pak_initialize_characters(app: tauri::AppHandle, repo: String) -> Result<(), String> {
     use tauri::Manager;
     let _guard = PAK_LOCK.lock().map_err(|e| e.to_string())?;
-    let (a, b) = roots(&active, &disabled)?;
+    let r = repo_only(&repo)?;
     let resources = app.path().resource_dir().map_err(|e| e.to_string())?;
-    initialize_default_characters(&a, &b, &resources.join("resources").join("neverness-defaults"))
+    initialize_default_characters(&r, &resources.join("resources").join("neverness-defaults"))
 }
 
-/// 列出生效目录中已有角色封面及其真实文件名。
+/// 列出 Mod 仓库中已有角色封面及其真实文件名。
 #[tauri::command]
-pub fn pak_character_covers(active: String, disabled: String) -> Result<BTreeMap<String, String>, String> {
+pub fn pak_character_covers(repo: String) -> Result<BTreeMap<String, String>, String> {
     let _guard = PAK_LOCK.lock().map_err(|e| e.to_string())?;
-    let (root, _) = roots(&active, &disabled)?;
+    let r = repo_only(&repo)?;
     let mut names = BTreeMap::new();
-    for entry in fs::read_dir(root).map_err(|e| e.to_string())? {
+    for entry in fs::read_dir(r).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         let meta = fs::symlink_metadata(entry.path()).map_err(|e| e.to_string())?;
         if meta.is_dir() && !is_link(&meta) {
@@ -1113,14 +1972,14 @@ pub fn pak_character_covers(active: String, disabled: String) -> Result<BTreeMap
     Ok(names)
 }
 
-/// 将角色封面保存到生效目录的角色根目录。
+/// 将角色封面保存到 Mod 仓库的角色根目录。
 #[tauri::command]
-pub fn pak_set_character_cover(active: String, disabled: String, character: String, image_path: String) -> Result<(), String> {
+pub fn pak_set_character_cover(repo: String, character: String, image_path: String) -> Result<(), String> {
     use std::io::Write;
     let _guard = PAK_LOCK.lock().map_err(|e| e.to_string())?;
-    let (root, _) = roots(&active, &disabled)?;
+    let r = repo_only(&repo)?;
     segment(&character)?;
-    let dir = root.join(&character);
+    let dir = r.join(&character);
     match fs::symlink_metadata(&dir) {
         Ok(meta) if meta.is_dir() && !is_link(&meta) => (),
         Ok(_) => return Err("角色路径不是普通目录".into()),
@@ -1143,27 +2002,65 @@ fn rename_keys<T: Clone>(map: &mut std::collections::HashMap<String, T>, old: &s
     Ok(())
 }
 
-/// 重命名异环角色双目录，并同步预设与配置关联。
+/// 重命名 Mod 仓库中的角色目录，并重建生效目录中对应的 NTFS 目录联接，同步预设与配置关联。
 #[tauri::command]
-pub fn pak_rename_character(active: String, disabled: String, old_name: String, new_name: String) -> Result<(), String> {
+pub fn pak_rename_character(repo: String, active: String, old_name: String, new_name: String) -> Result<(), String> {
     let new_name = new_name.trim();
     segment(&old_name)?; segment(new_name)?;
     if old_name == new_name { return Ok(()); }
     if old_name.to_lowercase() == new_name.to_lowercase() { return Err("暂不支持仅修改大小写的角色重命名".into()); }
     let _guard = PAK_LOCK.lock().map_err(|e| e.to_string())?;
-    let (a, b) = roots(&active, &disabled)?;
-    let mut paths = Vec::new();
-    for root in [&a, &b] {
-        let from = root.join(&old_name); let to = root.join(new_name);
-        match fs::symlink_metadata(&to) { Ok(_) => return Err(format!("目标角色目录已存在：{}", to.display())), Err(e) if e.kind() == std::io::ErrorKind::NotFound => (), Err(e) => return Err(e.to_string()) }
-        match fs::symlink_metadata(&from) {
-            Ok(meta) if meta.is_dir() && !is_link(&meta) => paths.push((from, to)),
-            Ok(_) => return Err("角色目录不是普通目录".into()),
+    let (r, a) = roots(&repo, &active)?;
+    let from = r.join(&old_name);
+    let to = r.join(new_name);
+    match fs::symlink_metadata(&to) {
+        Ok(_) => return Err(format!("目标角色目录已存在：{}", to.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.to_string()),
+    }
+    match fs::symlink_metadata(&from) {
+        Ok(meta) if meta.is_dir() && !is_link(&meta) => (),
+        Ok(_) => return Err("角色目录不是普通目录".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err("角色文件夹不存在，请刷新角色列表".into()),
+        Err(e) => return Err(e.to_string()),
+    }
+
+    let mut active_mods: Vec<String> = Vec::new();
+    let active_old = a.join(&old_name);
+    let active_new = a.join(new_name);
+    if a.exists() && fs::symlink_metadata(&active_old).is_ok() {
+        match fs::symlink_metadata(&active_new) {
+            Ok(_) => return Err(format!("游戏生效目录已存在目标角色目录：{}", active_new.display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
             Err(e) => return Err(e.to_string()),
         }
+        let old_char_meta = fs::symlink_metadata(&active_old).map_err(|e| e.to_string())?;
+        if is_link(&old_char_meta) || !old_char_meta.is_dir() {
+            return Err("生效目录中的旧角色路径不是普通目录".into());
+        }
+        for entry in fs::read_dir(&active_old).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let mod_name = entry.file_name().to_string_lossy().into_owned();
+            match junction::inspect_active_slot(&entry.path(), &r)? {
+                ActiveSlot::JunctionToRepo { canonical_target } => {
+                    let expected = fs::canonicalize(from.join(&mod_name)).map_err(|e| e.to_string())?;
+                    if canonical_target != expected {
+                        return Err(format!("生效目录中 {mod_name} 未指向原角色仓库目录"));
+                    }
+                    active_mods.push(mod_name);
+                }
+                ActiveSlot::Absent => (),
+                ActiveSlot::DanglingJunctionToRepo => return Err(format!("生效目录存在无法确认归属的悬空联接 ({old_name}/{mod_name})，已中止角色重命名")),
+                ActiveSlot::RealDir => return Err(format!("生效目录存在未纳管实体 Mod ({old_name}/{mod_name})，请先迁移后再重命名角色")),
+                ActiveSlot::ForeignLink(reason) => return Err(format!("生效目录存在外部链接 ({reason})，已中止角色重命名")),
+                ActiveSlot::OtherFile => return Err(format!("生效目录存在异常文件 ({old_name}/{mod_name})，已中止角色重命名")),
+            }
+        }
     }
-    if paths.is_empty() { return Err("角色文件夹不存在，请刷新角色列表".into()); }
+    if !active_mods.is_empty() {
+        junction::ensure_ntfs_volume(&a)?;
+    }
+
     let mut cfg = crate::config::load_config();
     let game = cfg.games.iter_mut().find(|g| g.id == "neverness").ok_or("未配置异环")?;
     rename_keys(&mut game.mod_sections, &old_name, new_name)?;
@@ -1177,17 +2074,29 @@ pub fn pak_rename_character(active: String, disabled: String, old_name: String, 
     for value in cfg.pak_character_renames.values_mut() { if *value == old_name { *value = new_name.to_string(); } }
     cfg.pak_character_renames.insert(old_name.clone(), new_name.to_string());
     cfg.pak_character_renames.retain(|key, value| key != value);
-    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
-    for (from, to) in paths {
-        if let Err(e) = fs::rename(&from, &to) {
-            let failures: Vec<_> = moved.iter().rev().filter_map(|(src, dst)| fs::rename(dst, src).err().map(|err| format!("{}: {err}", dst.display()))).collect();
-            return Err(format!("重命名失败: {e}。回退失败项：{}", if failures.is_empty() { "无".into() } else { failures.join("；") }));
+
+    for mod_name in &active_mods {
+        junction::remove_junction(&active_old.join(mod_name), &r)?;
+    }
+    if let Err(e) = fs::rename(&from, &to) {
+        for mod_name in &active_mods {
+            let _ = junction::create_junction(&active_old.join(mod_name), &from.join(mod_name));
         }
-        moved.push((from, to));
+        return Err(format!("重命名失败: {e}"));
     }
     if let Err(e) = crate::config::save_config(&cfg) {
-        let failures: Vec<_> = moved.iter().rev().filter_map(|(src, dst)| fs::rename(dst, src).err().map(|err| format!("{}: {err}", dst.display()))).collect();
-        return Err(format!("保存关联失败: {e}。目录回退失败项：{}", if failures.is_empty() { "无".into() } else { failures.join("；") }));
+        let _ = fs::rename(&to, &from);
+        for mod_name in &active_mods {
+            let _ = junction::create_junction(&active_old.join(mod_name), &from.join(mod_name));
+        }
+        return Err(format!("保存关联失败，已回退: {e}"));
+    }
+    cleanup_empty_active_char_dir(&a, &old_name);
+    for mod_name in &active_mods {
+        let target_mod = to.join(mod_name);
+        if target_mod.is_dir() {
+            junction::create_junction(&active_new.join(mod_name), &target_mod)?;
+        }
     }
     Ok(())
 }
@@ -1198,14 +2107,14 @@ pub fn pak_list_presets() -> Vec<crate::config::PakPreset> {
     crate::config::load_config().pak_presets
 }
 
-/// 快照双目录中的 Mod；遇到冲突或扫描错误时拒绝保存。
+/// 快照 Mod 仓库及启用联接状态；遇到冲突或扫描错误时拒绝保存。
 #[tauri::command]
-pub fn pak_save_preset(active: String, disabled: String, name: String) -> Result<(), String> {
+pub fn pak_save_preset(repo: String, active: String, name: String) -> Result<(), String> {
     let name = name.trim();
     if name.is_empty() { return Err("预设名称不能为空".into()); }
-    let entries = pak_scan_blocking(active, disabled)?;
+    let entries = pak_scan_blocking(repo, active)?;
     for entry in &entries {
-        if entry.conflict { return Err(format!("存在同名目录冲突：{}/{}，请处理后再保存", entry.character, entry.name)); }
+        if entry.conflict { return Err(format!("存在目录冲突：{}/{}，请处理后再保存", entry.character, entry.name)); }
         if let Some(error) = &entry.error { return Err(format!("无法保存 {}/{}：{}", entry.character, entry.name, error)); }
         segment(&entry.character)?;
         segment(&entry.name)?;
@@ -1244,21 +2153,38 @@ pub struct PakPresetCheck {
     pub conflicts: Vec<String>,
 }
 
-fn check_pak_entries(a: &Path, b: &Path, entries: &[crate::config::PakPresetEntry]) -> Result<PakPresetCheck, String> {
+fn check_pak_entries(r: &Path, a: &Path, entries: &[crate::config::PakPresetEntry]) -> Result<PakPresetCheck, String> {
     let mut result = PakPresetCheck { missing: Vec::new(), conflicts: Vec::new() };
+    let active_exists = a.exists();
     for entry in entries {
         let label = format!("{}/{}", entry.character, entry.name);
-        let active = safe_child(a, &entry.character, &entry.name)?;
-        let disabled = safe_child(b, &entry.character, &entry.name)?;
-        let probe = |path: &Path| match fs::symlink_metadata(path) {
-            Ok(_) => Ok(true),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(format!("检查 {} 失败: {e}", path.display())),
-        };
-        match (probe(&active)?, probe(&disabled)?) {
-            (false, false) => result.missing.push(label),
-            (true, true) => result.conflicts.push(label),
-            _ => (),
+        let repo_mod = safe_child(r, &entry.character, &entry.name)?;
+        match fs::symlink_metadata(&repo_mod) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                result.missing.push(label);
+                continue;
+            }
+            Err(e) => return Err(format!("检查 {} 失败: {e}", repo_mod.display())),
+            Ok(meta) if !meta.is_dir() || is_link(&meta) => {
+                result.conflicts.push(label);
+                continue;
+            }
+            Ok(_) => (),
+        }
+        if active_exists {
+            let slot = safe_child(a, &entry.character, &entry.name)?;
+            match junction::inspect_active_slot(&slot, r)? {
+                ActiveSlot::Absent => (),
+                ActiveSlot::JunctionToRepo { canonical_target } => {
+                    let canon_repo_mod = fs::canonicalize(&repo_mod).map_err(|e| e.to_string())?;
+                    if canonical_target != canon_repo_mod {
+                        result.conflicts.push(label);
+                    }
+                }
+                ActiveSlot::DanglingJunctionToRepo | ActiveSlot::ForeignLink(_) | ActiveSlot::RealDir | ActiveSlot::OtherFile => {
+                    result.conflicts.push(label);
+                }
+            }
         }
     }
     Ok(result)
@@ -1266,36 +2192,53 @@ fn check_pak_entries(a: &Path, b: &Path, entries: &[crate::config::PakPresetEntr
 
 /// 应用前检查预设中缺失和冲突的 Mod，不修改任何文件。
 #[tauri::command]
-pub fn pak_check_preset(active: String, disabled: String, name: String) -> Result<PakPresetCheck, String> {
+pub fn pak_check_preset(repo: String, active: String, name: String) -> Result<PakPresetCheck, String> {
     let config = crate::config::load_config();
     let preset = config.pak_presets.iter().find(|preset| preset.name == name).ok_or("预设不存在")?;
     let _guard = PAK_LOCK.lock().map_err(|e| format!("管理锁不可用: {e}"))?;
-    let (a, b) = roots(&active, &disabled)?;
-    check_pak_entries(&a, &b, &preset.entries)
+    let (r, a) = roots(&repo, &active)?;
+    check_pak_entries(&r, &a, &preset.entries)
 }
 
-fn apply_pak_entries(a: &Path, b: &Path, entries: &[crate::config::PakPresetEntry], skip_conflicts: &[String]) -> PakPresetResult {
+fn apply_pak_entries(r: &Path, a: &Path, entries: &[crate::config::PakPresetEntry], skip_conflicts: &[String]) -> PakPresetResult {
     let mut result = PakPresetResult { moved: 0, missing: Vec::new(), error: None };
     for entry in entries {
         let label = format!("{}/{}", entry.character, entry.name);
         if skip_conflicts.contains(&label) { continue; }
         let step = (|| -> Result<bool, String> {
-            let active = safe_child(a, &entry.character, &entry.name)?;
-            let disabled = safe_child(b, &entry.character, &entry.name)?;
-            let probe = |path: &Path| -> Result<bool, String> {
-                match fs::symlink_metadata(path) {
-                    Ok(_) => Ok(true),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-                    Err(e) => Err(format!("检查目录失败: {e}")),
+            let repo_mod = safe_child(r, &entry.character, &entry.name)?;
+            match fs::symlink_metadata(&repo_mod) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    result.missing.push(label.clone());
+                    return Ok(false);
+                }
+                Err(e) => return Err(format!("检查仓库目录失败: {e}")),
+                Ok(meta) if !meta.is_dir() || is_link(&meta) => return Err("仓库 Mod 目录无效或包含重解析点".into()),
+                Ok(_) => (),
+            }
+            let current_enabled = if !a.exists() {
+                false
+            } else {
+                let slot = safe_child(a, &entry.character, &entry.name)?;
+                match junction::inspect_active_slot(&slot, r)? {
+                    ActiveSlot::Absent => false,
+                    ActiveSlot::JunctionToRepo { canonical_target } => {
+                        let canon_repo_mod = fs::canonicalize(&repo_mod).map_err(|e| e.to_string())?;
+                        if canonical_target != canon_repo_mod {
+                            return Err("生效目录中的联接指向仓库内其他目录，请重新检查预设".into());
+                        }
+                        true
+                    }
+                    ActiveSlot::RealDir | ActiveSlot::ForeignLink(_) | ActiveSlot::DanglingJunctionToRepo | ActiveSlot::OtherFile => {
+                        return Err("出现未确认的生效目录冲突，已中止处理，请重新检查预设".into());
+                    }
                 }
             };
-            match (probe(&active)?, probe(&disabled)?) {
-                (false, false) => { result.missing.push(label.clone()); Ok(false) },
-                (true, true) => Err("出现未确认的同名目录冲突，未覆盖，请重新检查预设".into()),
-                (true, false) if entry.enabled => Ok(false),
-                (false, true) if !entry.enabled => Ok(false),
-                _ => { toggle_locked(a, b, &entry.character, &entry.name, entry.enabled)?; Ok(true) },
+            if current_enabled == entry.enabled {
+                return Ok(false);
             }
+            toggle_locked(r, a, &entry.character, &entry.name, entry.enabled)?;
+            Ok(true)
         })();
         match step {
             Ok(true) => result.moved += 1,
@@ -1308,30 +2251,60 @@ fn apply_pak_entries(a: &Path, b: &Path, entries: &[crate::config::PakPresetEntr
 
 /// 应用预设中记录的 Mod；未记录的 Mod 保持原状。
 #[tauri::command]
-pub fn pak_apply_preset(active: String, disabled: String, name: String, skip_conflicts: Vec<String>) -> Result<PakPresetResult, String> {
+pub fn pak_apply_preset(repo: String, active: String, name: String, skip_conflicts: Vec<String>) -> Result<PakPresetResult, String> {
     let config = crate::config::load_config();
     let preset = config.pak_presets.iter().find(|preset| preset.name == name).ok_or("预设不存在")?;
     let _guard = PAK_LOCK.lock().map_err(|e| format!("管理锁不可用: {e}"))?;
-    let (a, b) = roots(&active, &disabled)?;
-    Ok(apply_pak_entries(&a, &b, &preset.entries, &skip_conflicts))
+    let (r, a) = roots(&repo, &active)?;
+    Ok(apply_pak_entries(&r, &a, &preset.entries, &skip_conflicts))
 }
 
 #[tauri::command]
-pub fn pak_toggle(active: String, disabled: String, character: String, name: String, enable: bool) -> Result<(), String> {
+pub fn pak_toggle(repo: String, active: String, character: String, name: String, enable: bool) -> Result<(), String> {
     let _guard = PAK_LOCK.lock().map_err(|e| e.to_string())?;
-    let (a,b) = roots(&active, &disabled)?;
-    toggle_locked(&a, &b, &character, &name, enable)
+    let (r, a) = roots(&repo, &active)?;
+    toggle_locked(&r, &a, &character, &name, enable)
 }
 
-fn toggle_locked(a: &Path, b: &Path, character: &str, name: &str, enable: bool) -> Result<(), String> {
-    let (src_root,dst_root) = if enable { (b,a) } else { (a,b) };
-    let src = safe_child(src_root, &character, &name)?; let dst = safe_child(dst_root, &character, &name)?;
-    if is_link(&fs::symlink_metadata(&src).map_err(|e| format!("读取源目录失败: {e}"))?) { return Err("不支持链接或重解析点目录".into()); }
-    groups(&src)?; if dst.exists() { return Err("目标目录已存在，未覆盖".into()); }
-    fs::create_dir_all(dst.parent().ok_or("无效目标")?).map_err(|e| e.to_string())?;
-    match fs::rename(&src, &dst) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => move_cross_volume(&src, &dst),
-        Err(e) => Err(format!("移动失败，原文件保留: {e}")),
+fn toggle_locked(r: &Path, a: &Path, character: &str, name: &str, enable: bool) -> Result<(), String> {
+    let repo_mod = safe_child(r, character, name)?;
+    let slot = safe_child(a, character, name)?;
+    let repo_meta = fs::symlink_metadata(&repo_mod).map_err(|e| format!("读取仓库 Mod 目录失败: {e}"))?;
+    if is_link(&repo_meta) || !repo_meta.is_dir() {
+        return Err("仓库 Mod 目录无效或包含重解析点".into());
+    }
+    groups(&repo_mod)?;
+
+    if enable {
+        let canon_repo_mod = fs::canonicalize(&repo_mod).map_err(|e| e.to_string())?;
+        if a.exists() {
+            match junction::inspect_active_slot(&slot, r)? {
+                ActiveSlot::Absent => (),
+                ActiveSlot::JunctionToRepo { canonical_target } if canonical_target == canon_repo_mod => return Ok(()),
+                ActiveSlot::RealDir => return Err("游戏生效目录已存在同名实体文件夹，请先在顶部迁移或手动处理后再启用".into()),
+                ActiveSlot::ForeignLink(reason) => return Err(format!("游戏生效目录已存在外部链接 ({reason})，未覆盖")),
+                ActiveSlot::JunctionToRepo { .. } | ActiveSlot::DanglingJunctionToRepo => return Err("游戏生效目录已有同位联接冲突，请手动检查".into()),
+                ActiveSlot::OtherFile => return Err("游戏生效目录存在同名文件冲突，无法创建目录联接".into()),
+            }
+        }
+        junction::create_junction(&slot, &repo_mod)
+    } else {
+        if !a.exists() {
+            return Ok(());
+        }
+        let canon_repo_mod = fs::canonicalize(&repo_mod).map_err(|e| e.to_string())?;
+        match junction::inspect_active_slot(&slot, r)? {
+            ActiveSlot::Absent => Ok(()),
+            ActiveSlot::JunctionToRepo { canonical_target } if canonical_target == canon_repo_mod => {
+                junction::remove_junction(&slot, r)?;
+                cleanup_empty_active_char_dir(a, character);
+                Ok(())
+            }
+            ActiveSlot::JunctionToRepo { .. } => Err("生效目录中的联接指向仓库内其他目录，已拒绝移除".into()),
+            ActiveSlot::DanglingJunctionToRepo => Err("生效目录中的联接目标不存在，无法确认归属，已拒绝移除".into()),
+            ActiveSlot::RealDir => Err("游戏生效目录是实体文件夹而非目录联接，请先迁移到仓库后再停用".into()),
+            ActiveSlot::ForeignLink(reason) => Err(format!("生效目录是外部链接 ({reason})，已拒绝移除")),
+            ActiveSlot::OtherFile => Err("游戏生效目录存在同名普通文件，未做修改".into()),
+        }
     }
 }

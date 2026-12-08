@@ -840,8 +840,8 @@ pub async fn market_download(
     let installed = tokio::task::spawn_blocking(move || {
         if let Some(disabled) = pak_disabled_owned {
             crate::pak::pak_import_blocking(
-                mods_path_owned,
                 disabled,
+                mods_path_owned,
                 tmp_path_str,
                 character_owned,
                 mod_name_owned.clone(),
@@ -1067,7 +1067,8 @@ async fn save_mod_cover_image(cover_url: &str, mod_dir: &std::path::Path, pak: O
         return Err("不支持的封面格式（仅 png/jpg/webp）".into());
     };
     if let Some((active, disabled, character, name)) = pak {
-        return crate::pak::save_market_cover(active, disabled, character, name, &bytes, ext);
+        let _ = active;
+        return crate::pak::save_market_cover(disabled, character, name, &bytes, ext);
     }
     let target = mod_dir.join(format!("_cover.{ext}"));
     std::fs::write(&target, &bytes).map_err(|e| format!("写入封面失败: {e}"))?;
