@@ -44,13 +44,17 @@ fn infer_game(dir_name: &str) -> Option<(&'static str, &'static str)> {
 
 // ===== Tauri 命令 =====
 
-/// 构造一个「空路径」的内置游戏记录（Mods 路径待用户配置）
-fn builtin_game(id: &str, name: &str) -> Game {
+/// 构造一个空路径的游戏记录（Mods 路径 / PAK 仓库等待用户配置）
+fn new_game(id: String, name: String, kind: &str) -> Game {
     Game {
-        id: id.to_string(),
-        name: name.to_string(),
-        market_sources: std::collections::HashMap::new(),
+        id,
+        name,
+        kind: kind.to_string(),
         mods_path: String::new(),
+        pak_active: String::new(),
+        pak_launcher: String::new(),
+        pak_character_renames: std::collections::HashMap::new(),
+        market_sources: std::collections::HashMap::new(),
         presets: Vec::new(),
         sections: Vec::new(),
         mod_sections: std::collections::HashMap::new(),
@@ -65,6 +69,12 @@ fn builtin_game(id: &str, name: &str) -> Game {
         launch_mode: String::new(),
         launch_args: String::new(),
     }
+}
+
+/// 构造一个「空路径」的内置游戏记录（Mods 路径待用户配置）
+fn builtin_game(id: &str, name: &str) -> Game {
+    let kind = if id == "neverness" { "pak" } else { "xxmi" };
+    new_game(id.to_string(), name.to_string(), kind)
 }
 
 /// 首次启动时预置五款内置游戏（空路径），让干净环境也能直接看到游戏列表，
@@ -88,7 +98,18 @@ fn ensure_builtin_games(cfg: &mut AppConfig) -> bool {
 #[tauri::command]
 fn list_games() -> Vec<Game> {
     let mut cfg = load_config();
-    ensure_builtin_games(&mut cfg);
+    let mut changed = ensure_builtin_games(&mut cfg);
+    // 把旧配置缺失的游戏类型补齐：异环固定为 pak，其余非 pak 统一为 xxmi
+    for g in &mut cfg.games {
+        let want = if g.id == "neverness" || g.kind.eq_ignore_ascii_case("pak") { "pak" } else { "xxmi" };
+        if g.kind != want {
+            g.kind = want.to_string();
+            changed = true;
+        }
+    }
+    if changed {
+        let _ = save_config(&cfg);
+    }
     cfg.games
 }
 
@@ -111,25 +132,7 @@ fn set_active_game(id: String) -> Result<(), String> {
             .find(|(_, gid, _)| *gid == id)
             .map(|(_, _, name)| name.to_string())
             .ok_or_else(|| format!("游戏不存在: {id}"))?;
-        cfg.games.push(Game {
-            id: id.clone(),
-            name: default_name,
-            market_sources: std::collections::HashMap::new(),
-            mods_path: String::new(),
-            presets: Vec::new(),
-            sections: Vec::new(),
-            mod_sections: std::collections::HashMap::new(),
-            mod_notes: std::collections::HashMap::new(),
-            pinned_mods: Vec::new(),
-            character_order: Vec::new(),
-            gb_game_id: 0,
-            gb_category_id: 0,
-            game_path: String::new(),
-            launcher_path: String::new(),
-            giml_path: String::new(),
-            launch_mode: String::new(),
-            launch_args: String::new(),
-        });
+        cfg.games.push(builtin_game(&id, &default_name));
     }
     let mods_path = cfg
         .games
@@ -175,25 +178,9 @@ fn add_game(mods_path: String) -> Result<Game, String> {
     if let Some(existing) = cfg.games.iter().find(|g| g.mods_path == mods_path) {
         return Ok(existing.clone());
     }
-    let game = Game {
-        id: id.clone(),
-        name: name.clone(),
-        mods_path,
-        market_sources: std::collections::HashMap::new(),
-        presets: Vec::new(),
-        sections: Vec::new(),
-        mod_sections: std::collections::HashMap::new(),
-        mod_notes: std::collections::HashMap::new(),
-        pinned_mods: Vec::new(),
-        character_order: Vec::new(),
-        gb_game_id: 0,
-        gb_category_id: 0,
-        game_path: String::new(),
-        launcher_path: String::new(),
-        giml_path: String::new(),
-        launch_mode: String::new(),
-        launch_args: String::new(),
-    };
+    let kind = if id == "neverness" { "pak" } else { "xxmi" };
+    let mut game = new_game(id.clone(), name.clone(), kind);
+    game.mods_path = mods_path;
     cfg.games.push(game.clone());
     if cfg.active_game_id.is_empty() {
         cfg.active_game_id = game.id.clone();
@@ -215,6 +202,132 @@ fn remove_game(id: String) -> Result<(), String> {
         cfg.active_game_id = cfg.games.first().map(|g| g.id.clone()).unwrap_or_default();
     }
     save_config(&cfg)
+}
+
+/// 添加一个 PAK 类型游戏（只需游戏名与 Mod 仓库；生效目录添加后再到系统设置中选择）
+#[tauri::command]
+fn add_pak_game(name: String, repo: String) -> Result<Game, String> {
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        return Err("请输入游戏名称".into());
+    }
+    if name.chars().count() > 40 {
+        return Err("游戏名称不能超过 40 个字符".into());
+    }
+    let repo = pak::validate_plain_dir(&repo, "Mod 仓库")?;
+    let mut cfg = load_config();
+    if cfg.games.iter().any(|g| g.name.eq_ignore_ascii_case(&name)) {
+        return Err(format!("已存在同名游戏：{name}"));
+    }
+    let base = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let mut id = format!("pak-{base}");
+    let mut suffix = 1u32;
+    while cfg.games.iter().any(|g| g.id == id) {
+        suffix += 1;
+        id = format!("pak-{base}-{suffix}");
+    }
+    let mut game = new_game(id, name, "pak");
+    game.mods_path = repo;
+    cfg.games.push(game.clone());
+    if cfg.active_game_id.is_empty() {
+        cfg.active_game_id = game.id.clone();
+    }
+    save_config(&cfg)?;
+    Ok(game)
+}
+
+/// 设置 PAK 游戏的 Mod 生效目录（用户手动选择，必须已存在的普通文件夹）。
+/// 更改后会把旧生效目录中指向本仓库的联接自动迁移到新目录。
+#[tauri::command]
+fn set_pak_game_active(id: String, active: String) -> Result<pak::PakPathResult, String> {
+    let active = pak::validate_plain_dir(&active, "Mod 生效目录")?;
+    let mut cfg = load_config();
+    let game = cfg
+        .games
+        .iter_mut()
+        .find(|g| g.id == id)
+        .ok_or_else(|| format!("游戏不存在: {id}"))?;
+    if !config::is_pak_game(game) {
+        return Err("该游戏不是 PAK 类型".into());
+    }
+    if !game.mods_path.is_empty() {
+        pak::ensure_disjoint(&game.mods_path, &active)?;
+    }
+    let old_active = game.pak_active.clone();
+    let repo = game.mods_path.clone();
+    if !old_active.trim().is_empty() {
+        pak::ensure_not_nested(&old_active, &active)?;
+    }
+    game.pak_active = active.clone();
+    save_config(&cfg)?;
+    let relink = if !old_active.trim().is_empty() {
+        pak::migrate_active_junctions(std::path::Path::new(&old_active), std::path::Path::new(&active), &repo)
+    } else {
+        Default::default()
+    };
+    Ok(pak::PakPathResult { path: active, relink })
+}
+
+/// 更改 PAK 游戏的 Mod 仓库（必须已存在的普通文件夹，且与生效目录互不包含）。
+/// 更改后会自动把生效目录中指向旧仓库的联接重连到新仓库中相同相对路径的 Mod。
+#[tauri::command]
+fn set_pak_game_repo(id: String, repo: String) -> Result<pak::PakPathResult, String> {
+    let repo = pak::validate_plain_dir(&repo, "Mod 仓库")?;
+    let mut cfg = load_config();
+    let game = cfg
+        .games
+        .iter_mut()
+        .find(|g| g.id == id)
+        .ok_or_else(|| format!("游戏不存在: {id}"))?;
+    if !config::is_pak_game(game) {
+        return Err("该游戏不是 PAK 类型".into());
+    }
+    if !game.pak_active.is_empty() {
+        pak::ensure_disjoint(&repo, &game.pak_active)?;
+    }
+    let old_repo = game.mods_path.clone();
+    let active = game.pak_active.clone();
+    game.mods_path = repo.clone();
+    save_config(&cfg)?;
+    let relink = if !old_repo.trim().is_empty() && !active.trim().is_empty() {
+        pak::relink_active_for_repo_change(std::path::Path::new(&active), &old_repo, &repo)
+    } else {
+        Default::default()
+    };
+    Ok(pak::PakPathResult { path: repo, relink })
+}
+
+/// 设置/清除 PAK 游戏的启动程序（空字符串 = 清除；不限制程序类型，只要求是已存在的文件）
+#[tauri::command]
+fn set_pak_game_launcher(id: String, path: String) -> Result<String, String> {
+    let path = path.trim().to_string();
+    if !path.is_empty() {
+        let p = std::path::Path::new(&path);
+        if !p.is_absolute() || !p.is_file() {
+            return Err("请选择已存在的程序文件".into());
+        }
+    }
+    let mut cfg = load_config();
+    let game = cfg
+        .games
+        .iter_mut()
+        .find(|g| g.id == id)
+        .ok_or_else(|| format!("游戏不存在: {id}"))?;
+    if !config::is_pak_game(game) {
+        return Err("该游戏不是 PAK 类型".into());
+    }
+    game.pak_launcher = path.clone();
+    save_config(&cfg)?;
+    Ok(path)
+}
+
+/// 启动用户为 PAK 游戏选择的启动程序（由用户自行决定程序类型，管理器只负责启动）
+#[tauri::command]
+fn launch_program(path: String) -> Result<(), String> {
+    launch::launch_program(&path)
 }
 
 /// 获取当前激活游戏的 mods_path（空字符串表示未配置）
@@ -559,25 +672,10 @@ fn set_game_mods_path(id: String, name: String, mods_path: String) -> Result<(),
     if let Some(g) = cfg.games.iter_mut().find(|g| g.id == id) {
         g.mods_path = mods_path;
     } else {
-        cfg.games.push(Game {
-            id: id.clone(),
-            name,
-            market_sources: std::collections::HashMap::new(),
-            mods_path,
-            presets: Vec::new(),
-            sections: Vec::new(),
-            mod_sections: std::collections::HashMap::new(),
-            mod_notes: std::collections::HashMap::new(),
-            pinned_mods: Vec::new(),
-            character_order: Vec::new(),
-            gb_game_id: 0,
-            gb_category_id: 0,
-            game_path: String::new(),
-            launcher_path: String::new(),
-            giml_path: String::new(),
-            launch_mode: String::new(),
-            launch_args: String::new(),
-        });
+        let kind = if id == "neverness" { "pak" } else { "xxmi" };
+        let mut game = new_game(id.clone(), name, kind);
+        game.mods_path = mods_path;
+        cfg.games.push(game);
         if cfg.active_game_id.is_empty() {
             cfg.active_game_id = id.clone();
         }
@@ -621,7 +719,7 @@ fn get_launch_config(id: String) -> Result<serde_json::Value, String> {
         "configured_giml_path": game.giml_path,
         "launch_mode": game.launch_mode,
         "launch_args": game.launch_args,
-        "supported_modes": launch::supported_modes(&game.id),
+        "supported_modes": launch::supported_modes(game),
         "importer": launch::importer_name(&game.id),
     }))
 }
@@ -671,23 +769,39 @@ fn set_launch_config(
     save_config(&cfg)
 }
 
-/// 异环导入前按文件名推断角色（中文、英文或拼音）。
+/// PAK 游戏导入前按文件名推断角色（当前激活游戏：中文、英文或拼音）。
 #[tauri::command]
 fn pak_guess_character(stem: String) -> String {
+    let cfg = load_config();
+    let Some(game) = active_game(&cfg) else { return String::new() };
+    if !config::is_pak_game(game) {
+        return String::new();
+    }
+    // 候选角色：内置游戏固化名单 + 角色自定义顺序 + 仓库里已有的角色文件夹
     let mut names: Vec<String> = BUILTIN_CHARACTERS
         .iter()
-        .find(|(id, _)| *id == "neverness")
+        .find(|(id, _)| *id == game.id)
         .map(|(_, list)| list.iter().map(|s| s.to_string()).collect())
         .unwrap_or_default();
-    let cfg = load_config();
-    if let Some(game) = cfg.games.iter().find(|g| g.id == "neverness") {
-        for name in &game.character_order {
-            if !names.iter().any(|existing| existing == name) {
-                names.push(name.clone());
+    let push_unique = |names: &mut Vec<String>, name: &str| {
+        if !name.is_empty() && !names.iter().any(|existing| existing == name) {
+            names.push(name.to_string());
+        }
+    };
+    for name in &game.character_order {
+        push_unique(&mut names, name);
+    }
+    if !game.mods_path.is_empty() {
+        if let Ok(entries) = std::fs::read_dir(&game.mods_path) {
+            for entry in entries.flatten() {
+                let meta = match entry.metadata() { Ok(meta) => meta, Err(_) => continue };
+                if meta.is_dir() {
+                    push_unique(&mut names, &entry.file_name().to_string_lossy());
+                }
             }
         }
     }
-    character_match::guess("neverness", &names, &stem)
+    character_match::guess(&game.id, &names, &stem)
 }
 
 /// 启动用户指定的 Aurora 程序。
@@ -1333,7 +1447,10 @@ fn set_mod_note(character: String, mod_name: String, note: String) -> Result<(),
 fn set_pak_mod_note(repo: String, character: String, mod_name: String, note: String) -> Result<(), String> {
     pak::validate_pak_entry(&repo, &character, &mod_name)?;
     let mut cfg = load_config();
-    let game = cfg.games.iter_mut().find(|game| game.id == "neverness").ok_or("异环游戏配置不存在")?;
+    let game = config::active_game_mut(&mut cfg).ok_or("尚未选择游戏")?;
+    if !config::is_pak_game(game) {
+        return Err("当前游戏不是 PAK 类型".into());
+    }
     let key = format!("{character}/{mod_name}");
     if note.trim().is_empty() { game.mod_notes.remove(&key); } else { game.mod_notes.insert(key, note); }
     save_config(&cfg)
@@ -1759,6 +1876,11 @@ pub fn run() {
             get_active_game_id,
             set_active_game,
             add_game,
+            add_pak_game,
+            set_pak_game_active,
+            set_pak_game_repo,
+            set_pak_game_launcher,
+            launch_program,
             remove_game,
             get_mods_path,
             set_mods_path,

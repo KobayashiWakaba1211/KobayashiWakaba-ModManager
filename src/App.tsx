@@ -134,7 +134,14 @@ type BuiltinGameInfo = {
 type Game = {
   id: string;
   name: string;
+  /** 游戏类型："xxmi"（普通 Mods 目录 + DISABLED_ 前缀）或 "pak"（独立 Mod 仓库 + 目录联接） */
+  kind?: string;
+  /** Mods 根目录（PAK 游戏为「Mod 仓库」） */
   mods_path: string;
+  /** PAK 游戏：Mod 生效目录（PAK 加载器实际读取的目录） */
+  pak_active?: string;
+  /** PAK 游戏：可选的启动程序（管理器只负责启动用户选择的程序） */
+  pak_launcher?: string;
   presets: Preset[];
   /** GameBanana 市场绑定（自定义游戏兜底，0 = 未绑定） */
   gb_game_id?: number;
@@ -188,6 +195,21 @@ function shortGameName(id: string): string {
       GenshinImpact: "原神",
     } as Record<string, string>
   )[id] || "游戏";
+}
+
+/** 更改仓库 / 生效目录后自动处理联接的结果 */
+type PakRelinkOutcome = {
+  linked: number;
+  removed: number;
+  removed_items: string[];
+  skipped: string[];
+};
+type PakPathResult = { path: string; relink: PakRelinkOutcome };
+
+/** 是否为 PAK 类型游戏（独立 Mod 仓库 + 目录联接启停）；旧数据缺 kind 时仅异环按 PAK 处理 */
+function gameIsPak(game?: { id: string; kind?: string } | null): boolean {
+  if (!game) return false;
+  return game.kind === "pak" || (!game.kind && game.id === "neverness");
 }
 
 // ===== 主题 =====
@@ -316,28 +338,41 @@ function App() {
   const [xxmiPath, setXxmiPath] = useState("");
   // 启动游戏（复刻 QAQM）：当前游戏的启动配置与临时选中的模式
   const [launchConfig, setLaunchConfig] = useState<LaunchConfig | null>(null);
-  const [pakDisabled, setPakDisabled] = useState(() => localStorage.getItem("emm.pak.repository") || "");
-  const [pakRoot, setPakRoot] = useState(() => localStorage.getItem("emm.pak.root") || "");
-  const [pakActive, setPakActive] = useState("");
-  const [pakPathError, setPakPathError] = useState("");
+  // 异环（内置 PAK 游戏）沿用 localStorage 中的全局配置（保持旧行为）
+  const [nevernessPakRepo, setNevernessPakRepo] = useState(() => localStorage.getItem("emm.pak.repository") || "");
+  const [nevernessPakRoot, setNevernessPakRoot] = useState(() => localStorage.getItem("emm.pak.root") || "");
+  const [nevernessPakActive, setNevernessPakActive] = useState("");
+  const [nevernessPakError, setNevernessPakError] = useState("");
+  // 当前激活游戏及其类型；PAK 路径：异环来自 localStorage，自定义 PAK 游戏来自 config.json 的 Game 记录
+  const activeGame = games.find((g) => g.id === activeGameId) || null;
+  const isNeverness = activeGameId === "neverness";
+  const isPak = isNeverness || gameIsPak(activeGame);
+  const pakRoot = isNeverness ? nevernessPakRoot : "";
+  const pakRepo = isNeverness ? nevernessPakRepo : isPak ? activeGame?.mods_path || "" : "";
+  const pakActive = isNeverness ? nevernessPakActive : isPak ? activeGame?.pak_active || "" : "";
+  const pakPathError = isNeverness
+    ? nevernessPakError
+    : isPak && activeGame
+      ? !pakRepo ? "尚未设置 Mod 仓库" : !pakActive ? "尚未选择 Mod 生效目录" : ""
+      : "";
   const pakMigrationPrompted = useRef(new Set<string>());
   useEffect(() => {
     let current = true;
-    setPakActive(""); setPakPathError("");
-    if (activeGameId === "neverness" && pakRoot) invoke<string>("pak_active_path", { gameRoot: pakRoot }).then((path) => { if (current) setPakActive(path); }).catch((e) => { if (current) setPakPathError(String(e)); });
+    setNevernessPakActive(""); setNevernessPakError("");
+    if (activeGameId === "neverness" && nevernessPakRoot) invoke<string>("pak_active_path", { gameRoot: nevernessPakRoot }).then((path) => { if (current) setNevernessPakActive(path); }).catch((e) => { if (current) setNevernessPakError(String(e)); });
     return () => { current = false; };
-  }, [activeGameId, pakRoot]);
+  }, [activeGameId, nevernessPakRoot]);
   useEffect(() => {
-    if (activeGameId !== "neverness" || !pakActive || pakMigrationPrompted.current.has(pakActive)) return;
-    pakMigrationPrompted.current.add(pakActive);
+    if (activeGameId !== "neverness" || !nevernessPakActive || pakMigrationPrompted.current.has(nevernessPakActive)) return;
+    pakMigrationPrompted.current.add(nevernessPakActive);
     void (async () => {
       try {
-        if (!await invoke<boolean>("pak_has_unmanaged_pak", { active: pakActive })) return;
+        if (!await invoke<boolean>("pak_has_unmanaged_pak", { active: nevernessPakActive })) return;
         const proceed = await confirm("游戏生效目录中发现尚未纳管的实体 PAK 文件。是否前往设置，选择或复用 Mod 仓库并检查迁移？迁移前会再次列出文件并要求确认。", { title: "发现旧版 Mod", kind: "info", okLabel: "前往设置", cancelLabel: "稍后处理" });
         if (proceed) setNav("settings");
-      } catch (error) { setPakPathError(`检查游戏 Mod 目录失败：${String(error)}`); }
+      } catch (error) { setNevernessPakError(`检查游戏 Mod 目录失败：${String(error)}`); }
     })();
-  }, [activeGameId, pakActive]);
+  }, [activeGameId, nevernessPakActive]);
   const [launchMode, setLaunchMode] = useState<string>("");
   const [launching, setLaunching] = useState(false);
   // 全局下载中心：进行中的下载任务（事件驱动，不持久化，退出程序即消失）
@@ -509,9 +544,14 @@ function App() {
     setLaunching(true);
     setError("");
     try {
-      if (activeGameId === "neverness") {
+      if (isNeverness) {
         await invoke("launch_aurora", { path: localStorage.getItem("emm.neverness.aurora_launcher") || "" });
         setMsg("已请求启动 Aurora；游戏启动由 Aurora 负责");
+      } else if (isPak) {
+        const launcher = activeGame?.pak_launcher || "";
+        if (!launcher) throw new Error("尚未选择启动程序，请先在系统设置或左侧栏选择");
+        await invoke("launch_program", { path: launcher });
+        setMsg(`已请求启动：${launcher.split(/[\\/]/).pop() || launcher}`);
       } else {
         await invoke("launch_game", { id: activeGameId, launchMode });
         setMsg(launchMode ? `正在启动（${launchMode}）` : "正在原版启动游戏");
@@ -643,7 +683,11 @@ function App() {
     const version = ++refreshRevision.current;
     try {
       const active = await invoke<string>("get_active_game_id");
-      const path = await invoke<string>("get_mods_path");
+      const rawPath = await invoke<string>("get_mods_path");
+      const gameList = await invoke<Game[]>("list_games");
+      const activeInfo = gameList.find((g) => g.id === active) || null;
+      // PAK 游戏的 mods_path 是「Mod 仓库」，不是 XXMI 结构，不能按角色/Mod 扫描
+      const path = gameIsPak(activeInfo) ? "" : rawPath;
       const [gs, ps, single] = await Promise.all([
         path ? invoke<CharacterGroup[]>("scan") : Promise.resolve([]),
         invoke<Preset[]>("list_presets"),
@@ -654,7 +698,7 @@ function App() {
         invoke<string>("get_mods_path"),
       ]);
       if (version !== refreshRevision.current) return;
-      if (active !== currentActive || path !== currentPath || active !== activeGameRef.current) {
+      if (active !== currentActive || rawPath !== currentPath || active !== activeGameRef.current) {
         await refreshGames();
         await refresh(skipOverlayNotify);
         return;
@@ -779,7 +823,7 @@ function App() {
             setDragActive(false);
             const paths = p.paths || [];
             if (paths.length > 0) {
-              if (activeGameId === "neverness") {
+              if (isPak) {
                 setNav("characters"); setPakDropped(paths); return;
               }
               invoke<ImportCandidate[]>("analyze_imports", { paths })
@@ -806,7 +850,7 @@ function App() {
       cancelled = true;
       if (unlisten) unlisten();
     };
-  }, [activeGameId]);
+  }, [activeGameId, isPak]);
 
   // 窗口尺寸已统一由 Rust 端（config.json）保存与恢复，此处不再重复读写 localStorage。
 
@@ -855,6 +899,83 @@ function App() {
       setMsg("游戏已移除");
       await refreshGames();
       await refresh();
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  /** 添加 PAK 游戏后：切到新游戏并前往系统设置选择 Mod 生效目录 */
+  async function handlePakGameAdded(gameId: string) {
+    await handleSwitchGame(gameId);
+    setNav("settings");
+    setMsg("游戏已添加，请在下方选择 Mod 生效目录");
+  }
+
+  /** 汇报更改仓库/生效目录后的联接自动处理结果（有未能自动处理的项时用错误提示样式） */
+  function reportPakRelink(prefix: string, relink: PakRelinkOutcome) {
+    const counts: string[] = [];
+    if (relink.linked) counts.push(`已自动迁移/重连 ${relink.linked} 个联接`);
+    if (relink.removed) counts.push(`已移除 ${relink.removed} 个联接`);
+    const lines = [counts.length ? `${prefix}（${counts.join("，")}）` : prefix];
+    if (relink.removed_items.length) lines.push(`以下 Mod 在新仓库中不存在，对应联接已移除：\n${relink.removed_items.join("\n")}`);
+    if (relink.skipped.length) lines.push(`未自动处理（请手动检查）：\n${relink.skipped.join("\n")}`);
+    const text = lines.join("\n\n");
+    if (relink.skipped.length) setError(text);
+    else setMsg(text);
+  }
+
+  /** 自定义 PAK 游戏：选择/更改 Mod 生效目录（旧目录中指向仓库的联接会自动迁移到新目录） */
+  async function handleChangePakActiveDir() {
+    if (!activeGame || !isPak || isNeverness) return;
+    try {
+      const picked = await open({ directory: true, multiple: false });
+      if (typeof picked !== "string") return;
+      const result = await invoke<PakPathResult>("set_pak_game_active", { id: activeGame.id, active: picked });
+      await refreshGames();
+      reportPakRelink("Mod 生效目录已更新", result.relink);
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  /** 自定义 PAK 游戏：更改 Mod 仓库（生效目录中指向旧仓库的联接会自动重连到新仓库） */
+  async function handleChangePakRepo() {
+    if (!activeGame || !isPak || isNeverness) return;
+    try {
+      const picked = await open({ directory: true, multiple: false });
+      if (typeof picked !== "string") return;
+      const result = await invoke<PakPathResult>("set_pak_game_repo", { id: activeGame.id, repo: picked });
+      await refreshGames();
+      reportPakRelink("Mod 仓库已更新", result.relink);
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  /** 自定义 PAK 游戏：选择启动程序（管理器只负责启动用户选择的程序） */
+  async function handleSelectPakLauncher() {
+    if (!activeGame || !isPak || isNeverness) return;
+    try {
+      const picked = await open({
+        multiple: false,
+        filters: [{ name: "启动程序", extensions: ["exe", "bat", "cmd", "lnk"] }],
+      });
+      if (typeof picked !== "string") return;
+      await invoke("set_pak_game_launcher", { id: activeGame.id, path: picked });
+      await refreshGames();
+      setMsg("启动程序已设置");
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  /** 自定义 PAK 游戏：清除已设置的启动程序 */
+  async function handleClearPakLauncher() {
+    if (!activeGame || !isPak || isNeverness) return;
+    try {
+      await invoke("set_pak_game_launcher", { id: activeGame.id, path: "" });
+      await refreshGames();
+      setMsg("启动程序已清除");
     } catch (e) {
       setError(String(e));
     }
@@ -1111,17 +1232,25 @@ function App() {
           {games.find((g) => g.id === activeGameId)?.name || "未选择游戏"}
         </span>
         <span
-          className={`path-display ${(activeGameId === "neverness" ? pakActive && pakDisabled && !pakPathError : modsPath) ? "" : "path-missing"}`}
-          title={activeGameId === "neverness" ? (pakPathError || (!pakActive ? "点击设置游戏根目录" : !pakDisabled ? "点击设置Mod 仓库" : `生效目录：${pakActive}\nMod 仓库：${pakDisabled}`)) : (modsPath || "点击配置当前游戏的 Mods 目录")}
+          className={`path-display ${(isPak ? !!pakActive && !!pakRepo && !pakPathError : !!modsPath) ? "" : "path-missing"}`}
+          title={isPak
+            ? (pakPathError || (!pakActive ? (isNeverness ? "点击设置游戏根目录" : "点击选择Mod 生效目录") : !pakRepo ? "点击设置Mod 仓库" : `生效目录：${pakActive}\nMod 仓库：${pakRepo}`))
+            : (modsPath || "点击配置当前游戏的 Mods 目录")}
           onClick={() => {
-            if (activeGameId === "neverness" ? (!pakActive || !pakDisabled || !!pakPathError) : !modsPath) setNav("settings");
+            if (isPak ? (!pakActive || !pakRepo || !!pakPathError) : !modsPath) setNav("settings");
           }}
         >
-          {activeGameId === "neverness" ? (pakPathError ? "游戏根目录无效（点击设置）" : !pakActive ? "未配置游戏根目录（点击设置）" : !pakDisabled ? "未配置Mod 仓库（点击设置）" : pakDisabled) : (modsPath || "未配置 Mods 目录（点击设置）")}
+          {isPak
+            ? (pakPathError
+              ? (isNeverness ? "游戏根目录无效（点击设置）" : !pakActive ? "未选择Mod 生效目录（点击设置）" : pakRepo ? "Mod 路径不可用（点击设置）" : "未配置Mod 仓库（点击设置）")
+              : !pakActive
+                ? (isNeverness ? "未配置游戏根目录（点击设置）" : "未选择Mod 生效目录（点击设置）")
+                : !pakRepo ? "未配置Mod 仓库（点击设置）" : (isNeverness ? pakRepo : pakActive))
+            : (modsPath || "未配置 Mods 目录（点击设置）")}
         </span>
         <button
-          disabled={activeGameId === "neverness"}
-          title={activeGameId === "neverness" ? "《异环》暂不支持悬浮窗" : "打开游戏内悬浮窗"}
+          disabled={isPak}
+          title={isPak ? `《${activeGame?.name || "该游戏"}》暂不支持悬浮窗` : "打开游戏内悬浮窗"}
           onClick={() => invoke("open_overlay").catch((e) => setError(String(e)))}
         >
           打开悬浮窗
@@ -1162,7 +1291,7 @@ function App() {
           </ul>
 
           {/* 启动面板（复刻 QAQM） */}
-          {activeGameId === "neverness" ? <div className="launch-panel"><div className="launch-mode-label launch-mode-label-centered">启动异环MOD加载器</div><button className="launch-primary-btn" onClick={handleLaunch} disabled={launching}>{launching ? "启动中..." : "启动Aurora"}</button></div> : <div className="launch-panel">
+          {isNeverness ? <div className="launch-panel"><div className="launch-mode-label launch-mode-label-centered">启动异环MOD加载器</div><button className="launch-primary-btn" onClick={handleLaunch} disabled={launching}>{launching ? "启动中..." : "启动Aurora"}</button></div> : isPak ? <div className="launch-panel"><div className="launch-mode-label launch-mode-label-centered">{activeGame?.pak_launcher ? "Mod 启动器" : "启动程序（可选）"}</div>{activeGame?.pak_launcher ? <button className="launch-primary-btn" onClick={handleLaunch} disabled={launching}>{launching ? "启动中..." : `🚀 启动 ${activeGame?.name || "启动程序"}`}</button> : <button className="launch-primary-btn" onClick={() => void handleSelectPakLauncher()}>选择启动程序</button>}</div> : <div className="launch-panel">
             <div className="launch-mode-label">启动模式</div>
             <div className="launch-mode-buttons">
               {(launchConfig?.supported_modes ?? []).map((mode) => (
@@ -1202,13 +1331,13 @@ function App() {
             <div className="empty">
               <div>
                 <p>尚未添加任何游戏</p>
-                <p className="hint">点击顶部「＋」，选择游戏的 Mods 目录（如 XXMI MODS\EndField Game\Mods）</p>
-                <button className="primary" onClick={handleAddGame}>＋ 添加游戏</button>
+                <p className="hint">前往「切换游戏」页面，点击「＋ 添加其他游戏」，可选择添加 XXMI 模组游戏或 PAK 模组游戏</p>
+                <button className="primary" onClick={() => setNav("games")}>＋ 前往添加游戏</button>
               </div>
             </div>
           ) : nav === "characters" ? (
-            activeGameId === "neverness" ? (
-              <NevernessCharactersView skinsCatalog={skinsCatalog} cardSize={cardSize} active={pakActive} disabled={pakDisabled} pathError={pakPathError} onSettings={() => setNav("settings")} dropped={pakDropped} onDropHandled={() => setPakDropped([])} updateKeys={updateKeys} checkingUpdates={checkingUpdates} onCheckUpdates={checkModUpdates} />
+            isPak ? (
+              <NevernessCharactersView key={activeGameId} gameId={activeGameId} skinsCatalog={skinsCatalog} cardSize={cardSize} active={pakActive} disabled={pakRepo} pathError={pakPathError} onSettings={() => setNav("settings")} dropped={pakDropped} onDropHandled={() => setPakDropped([])} updateKeys={updateKeys} checkingUpdates={checkingUpdates} onCheckUpdates={checkModUpdates} />
             ) : !modsPath ? (
               <div className="empty">
                 <div>
@@ -1280,10 +1409,11 @@ function App() {
             <MarketView
               key={activeGameId}
               gameId={activeGameId}
+              isPak={isPak}
               groups={groups}
               modsPath={modsPath}
               pakActive={pakActive}
-              pakDisabled={pakDisabled}
+              pakDisabled={pakRepo}
               pakPathError={pakPathError}
               initialChar={selectedChar}
               heroScale={marketHeroScale}
@@ -1305,8 +1435,8 @@ function App() {
               onRegisterUrl={registerTaskUrl}
               onCancelTask={cancelDlTask}
             />
-          ) : nav === "presets" && activeGameId === "neverness" ? (
-            <PakPresetsView active={pakActive} disabled={pakDisabled} pathError={pakPathError} onError={setError} />
+          ) : nav === "presets" && isPak ? (
+            <PakPresetsView key={activeGameId} gameId={activeGameId} active={pakActive} disabled={pakRepo} pathError={pakPathError} onError={setError} />
           ) : nav === "presets" ? (
             <PresetsView
               presets={presets}
@@ -1322,6 +1452,7 @@ function App() {
               activeGameId={activeGameId}
               onSwitch={handleSwitchGame}
               onAddGame={handleAddGame}
+              onPakGameAdded={handlePakGameAdded}
               onRemoveGame={handleRemoveGame}
               onRefreshGames={refreshGames}
             />
@@ -1342,14 +1473,20 @@ function App() {
             <SettingsView
               downloadDir={downloadDir}
               onChangeDownloadDir={handleChangeDownloadDir}
-              activeGameName={games.find((g) => g.id === activeGameId)?.name || activeGameId}
+              activeGameName={activeGame?.name || activeGameId}
               activeGameId={activeGameId}
+              isPak={isPak}
+              activeGame={activeGame}
               pakActive={pakActive}
               pakRoot={pakRoot}
-              onPakRootChange={(path) => { localStorage.setItem("emm.pak.root", path); setPakRoot(path); }}
-              pakDisabled={pakDisabled}
+              onPakRootChange={(path) => { localStorage.setItem("emm.pak.root", path); setNevernessPakRoot(path); }}
+              pakDisabled={pakRepo}
               pakPathError={pakPathError}
-              onPakDisabledChange={(path) => { localStorage.setItem("emm.pak.repository", path); setPakDisabled(path); }}
+              onPakDisabledChange={(path) => { localStorage.setItem("emm.pak.repository", path); setNevernessPakRepo(path); }}
+              onChangePakRepo={() => void handleChangePakRepo()}
+              onSelectPakActiveDir={() => void handleChangePakActiveDir()}
+              onSelectPakLauncher={() => void handleSelectPakLauncher()}
+              onClearPakLauncher={() => void handleClearPakLauncher()}
               activeModsPath={modsPath}
               onChangeModsPath={handleChangeModsPath}
               xxmiPath={xxmiPath}
@@ -4301,6 +4438,7 @@ type DlTask = {
 };
 function MarketView({
   gameId,
+  isPak,
   groups,
   modsPath,
   pakActive,
@@ -4319,6 +4457,8 @@ function MarketView({
 }: {
   /** 当前激活游戏 id（市场随游戏切换；key 绑定此值使切换时重建） */
   gameId: string;
+  /** 当前游戏是否为 PAK 类型（决定使用 PAK 安装流程） */
+  isPak: boolean;
   groups: CharacterGroup[];
   modsPath: string;
   pakActive: string;
@@ -4552,7 +4692,7 @@ function MarketView({
 
   async function preparePakInstall(f: MarketFile, d: MarketModDetail) {
     if (!/\.(zip|7z|rar)$/i.test(f.filename)) {
-      setError("异环市场安装支持 ZIP、7z 和 RAR 压缩包");
+      setError("PAK 市场安装支持 ZIP、7z 和 RAR 压缩包");
       return;
     }
     let character = "";
@@ -4638,7 +4778,7 @@ function MarketView({
           <h2>🛒 Mod 市场</h2>
           <span className="char-subtitle">
             来自 GameBanana 的 {GAME_NAMES[gameId] || gameId} Mod 在线检索
-            {gameId === "neverness" && "（支持 ZIP / 7z / RAR PAK 安装）"}
+            {isPak && "（支持 ZIP / 7z / RAR PAK 安装）"}
           </span>
           <div className="char-header-actions">
             <button
@@ -4962,11 +5102,11 @@ function MarketView({
                           <div className="market-dl-menu">
                             <button
                               className="market-dl-menu-item"
-                              disabled={gameId === "neverness" ? !pakActive || !pakDisabled || !!pakPathError : !modsPath}
-                              title={gameId === "neverness" ? "选择角色后下载安装 PAK Mod" : modsPath ? "下载并安装到对应角色目录" : "尚未配置 Mods 目录"}
+                              disabled={isPak ? !pakActive || !pakDisabled || !!pakPathError : !modsPath}
+                              title={isPak ? "选择角色后下载安装 PAK Mod" : modsPath ? "下载并安装到对应角色目录" : "尚未配置 Mods 目录"}
                               onClick={() => {
                                 setDlMenu(null);
-                                if (gameId === "neverness") void preparePakInstall(f, detail);
+                                if (isPak) void preparePakInstall(f, detail);
                                 else void handleDownload(f, detail);
                               }}
                             >
@@ -5029,7 +5169,7 @@ function MarketView({
       )}
       {pakInstall && <ImportDialog
         items={[{ path: pakInstall.file.filename, name: pakInstall.detail.name.replace(/[\\/:*?"<>|]/g, "_").replace(/[. ]+$/, "") || "Mod", character: pakInstall.character, size: 0 }]}
-        characters={Array.from(new Set([...(BUILTIN_COVERS.neverness || []), ...groups.map((g) => g.name)]))}
+        characters={Array.from(new Set([...(BUILTIN_COVERS[gameId] || []), ...groups.map((g) => g.name)]))}
         busy={false}
         pakMode
         onCancel={() => setPakInstall(null)}
@@ -5096,42 +5236,42 @@ function PresetsView({
 type PakPreset = { name: string; created_at: string; entries: { character: string; name: string; enabled: boolean }[] };
 type PakPresetResult = { moved: number; missing: string[]; error: string | null };
 
-function PakPresetsView({ active, disabled, pathError, onError }: { active: string; disabled: string; pathError: string; onError: (message: string) => void }) {
+function PakPresetsView({ gameId, active, disabled, pathError, onError }: { gameId: string; active: string; disabled: string; pathError: string; onError: (message: string) => void }) {
   const [items, setItems] = useState<PakPreset[]>([]);
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
-  const load = async () => setItems(await invoke<PakPreset[]>("pak_list_presets"));
-  useEffect(() => { void load().catch((e) => onError(String(e))); }, []);
+  const load = async () => setItems(await invoke<PakPreset[]>("pak_list_presets", { gameId }));
+  useEffect(() => { void load().catch((e) => onError(String(e))); }, [gameId]);
   async function run(action: () => Promise<void>) {
     if (busy) return;
     setBusy(true);
     try { await action(); } catch (e) { onError(String(e)); } finally { setBusy(false); }
   }
   function checkPaths() {
-    if (!active || !disabled || pathError) throw new Error(pathError || "请先在系统设置中配置异环生效目录和Mod 仓库");
+    if (!active || !disabled || pathError) throw new Error(pathError || "请先在系统设置中配置 Mod 生效目录和 Mod 仓库");
   }
   return <div className="view">
     <div className="view-header"><div><h2>预设配置</h2><div className="subtitle">保存仓库中 Mod 的启用状态；应用时只调整预设中记录的 Mod。</div></div></div>
     <div className="preset-form"><input value={name} onChange={(e) => setName(e.target.value)} placeholder="预设名称" />
       <button className="primary" disabled={busy} onClick={() => void run(async () => {
         checkPaths(); if (!name.trim()) throw new Error("请输入预设名称");
-        await invoke("pak_save_preset", { repo: disabled, active, name: name.trim() }); setName(""); await load();
+        await invoke("pak_save_preset", { gameId, repo: disabled, active, name: name.trim() }); setName(""); await load();
       })}>保存当前方案</button></div>
     <div className="preset-list">{items.map((p) => <div key={p.name} className="preset-card">
       <div className="preset-info"><div className="preset-title">{p.name}</div><div className="preset-sub">启用 {p.entries.filter((e) => e.enabled).length} 个 · 停用 {p.entries.filter((e) => !e.enabled).length} 个 · {p.created_at}</div></div>
       <div className="preset-actions"><button className="primary" disabled={busy} onClick={() => void run(async () => {
         checkPaths();
-        const check = await invoke<{ missing: string[]; conflicts: string[] }>("pak_check_preset", { repo: disabled, active, name: p.name });
+        const check = await invoke<{ missing: string[]; conflicts: string[] }>("pak_check_preset", { gameId, repo: disabled, active, name: p.name });
         if (check.missing.length) window.alert(`以下 Mod 已缺失，应用时将跳过：\n${check.missing.join("\n")}`);
         if (check.conflicts.length && !window.confirm(`以下 Mod 的映射存在冲突：\n${check.conflicts.join("\n")}\n\n继续应用将跳过这些冲突项，不覆盖或删除文件。是否继续？`)) return;
-        const result = await invoke<PakPresetResult>("pak_apply_preset", { repo: disabled, active, name: p.name, skipConflicts: check.conflicts });
+        const result = await invoke<PakPresetResult>("pak_apply_preset", { gameId, repo: disabled, active, name: p.name, skipConflicts: check.conflicts });
         const newlyMissing = result.missing.filter((item) => !check.missing.includes(item));
         const missing = newlyMissing.length ? `\n应用期间新发现缺失，已跳过：\n${newlyMissing.join("\n")}` : "";
         if (result.error) onError(`应用已停止：${result.error}\n已移动 ${result.moved} 个 Mod，之前的移动不会自动回滚。${missing}`);
         else if (missing) window.alert(`预设已应用，已移动 ${result.moved} 个 Mod。${missing}`);
       })}>应用</button><button className="danger" disabled={busy} onClick={() => void run(async () => {
         if (!window.confirm(`确定删除预设“${p.name}”？不会删除 Mod 文件。`)) return;
-        await invoke("pak_delete_preset", { name: p.name }); await load();
+        await invoke("pak_delete_preset", { gameId, name: p.name }); await load();
       })}>删除</button></div></div>)}
       {items.length === 0 && <div className="empty-hint">暂无预设，保存后可恢复当前 Mod 目录状态</div>}</div>
   </div>;
@@ -5143,6 +5283,7 @@ function GamesView({
   activeGameId,
   onSwitch,
   onAddGame,
+  onPakGameAdded,
   onRemoveGame,
   onRefreshGames,
 }: {
@@ -5150,6 +5291,8 @@ function GamesView({
   activeGameId: string;
   onSwitch: (id: string) => void;
   onAddGame: () => void;
+  /** 添加 PAK 游戏成功后：切到新游戏并前往系统设置选择生效目录 */
+  onPakGameAdded: (gameId: string) => void;
   onRemoveGame: (id: string) => void;
   onRefreshGames: () => void;
 }) {
@@ -5162,6 +5305,54 @@ function GamesView({
   const [bindingGame, setBindingGame] = useState<Game | null>(null);
   const [bindGameId, setBindGameId] = useState("");
   const [bindCatId, setBindCatId] = useState("");
+  // 添加游戏弹窗（选择类型：XXMI / PAK）
+  const [addOpen, setAddOpen] = useState(false);
+  const [addType, setAddType] = useState<"xxmi" | "pak">("xxmi");
+  const [pakName, setPakName] = useState("");
+  const [pakRepo, setPakRepo] = useState("");
+  const [addBusy, setAddBusy] = useState(false);
+  const [addError, setAddError] = useState("");
+
+  function openAddDialog() {
+    setAddType("xxmi");
+    setPakName("");
+    setPakRepo("");
+    setAddError("");
+    setAddOpen(true);
+  }
+
+  async function choosePakRepo() {
+    try {
+      const picked = await open({ directory: true, multiple: false });
+      if (typeof picked === "string") setPakRepo(picked);
+    } catch (e) {
+      setAddError(String(e));
+    }
+  }
+
+  async function submitPakGame() {
+    if (addBusy) return;
+    if (!pakName.trim()) {
+      setAddError("请输入游戏名称");
+      return;
+    }
+    if (!pakRepo) {
+      setAddError("请选择 Mod 仓库文件夹");
+      return;
+    }
+    setAddBusy(true);
+    setAddError("");
+    try {
+      const created = await invoke<Game>("add_pak_game", { name: pakName.trim(), repo: pakRepo });
+      setAddOpen(false);
+      await onRefreshGames();
+      onPakGameAdded(created.id);
+    } catch (e) {
+      setAddError(String(e));
+    } finally {
+      setAddBusy(false);
+    }
+  }
 
   const loadBuiltins = () => {
     invoke<BuiltinGameInfo[]>("list_builtin_games")
@@ -5309,7 +5500,7 @@ function GamesView({
             已支持 {cards.length} 个游戏 · 在「系统设置 → 当前游戏」里配置各游戏的 Mods 路径
           </div>
         </div>
-        <button className="primary" onClick={onAddGame}>＋ 添加其他游戏</button>
+        <button className="primary" onClick={openAddDialog}>＋ 添加其他游戏</button>
       </div>
 
       <div className="games-hint">
@@ -5318,7 +5509,8 @@ function GamesView({
           <div className="games-hint-title">切换游戏后到系统设置配置 Mods 路径</div>
           <div className="games-hint-text">
             XXMI 游戏请在「系统设置 → 当前游戏」中配置 <strong>Mods</strong> 文件夹，
-            例如 <code>XXMI MODS\EndField Game\Mods</code>；异环管理正在接入。
+            例如 <code>XXMI MODS\EndField Game\Mods</code>；PAK 游戏（如异环与自行添加的 PAK 游戏）使用独立的
+            <strong> Mod 仓库</strong>与<strong>游戏生效目录</strong>，添加后请到系统设置选择生效目录。
           </div>
         </div>
       </div>
@@ -5483,6 +5675,67 @@ function GamesView({
           </div>
         </div>
       )}
+
+      {/* 添加游戏弹窗：先选择模组类型，再填写对应信息 */}
+      {addOpen && (
+        <div className="modal-overlay" onClick={() => { if (!addBusy) setAddOpen(false); }}>
+          <div className="modal" role="dialog" aria-modal="true" aria-label="添加游戏" onClick={(e) => e.stopPropagation()} style={{ width: "min(580px, 92vw)", maxWidth: 580 }}>
+            <div className="modal-head"><h3>添加游戏</h3></div>
+            <div className="exit-body" style={{ padding: "18px 20px", display: "flex", flexDirection: "column", gap: 14 }}>
+              <div style={{ display: "flex", gap: 10 }}>
+                {([
+                  { key: "xxmi", title: "XXMI 模组游戏", desc: "Mods\\角色\\Mod 目录结构，用 DISABLED_ 前缀启停" },
+                  { key: "pak", title: "PAK 模组游戏", desc: "基于目录联接：Mod 实体存于仓库，启用时在生效位置建立联接" },
+                ] as const).map((opt) => (
+                  <button
+                    key={opt.key}
+                    type="button"
+                    onClick={() => { setAddType(opt.key); setAddError(""); }}
+                    style={{
+                      flex: 1, minWidth: 0, textAlign: "left", padding: "12px 14px", borderRadius: 10, cursor: "pointer",
+                      color: "var(--text)", overflowWrap: "anywhere", whiteSpace: "normal", height: "auto",
+                      border: addType === opt.key ? "1px solid var(--accent)" : "1px solid var(--border)",
+                      background: addType === opt.key ? "var(--bg-hover)" : "var(--bg-elevated)",
+                    }}
+                  >
+                    <div style={{ fontWeight: 600, marginBottom: 4 }}>{opt.title}</div>
+                    <div style={{ fontSize: 12, color: "var(--text-dim)", lineHeight: 1.5, overflowWrap: "anywhere" }}>{opt.desc}</div>
+                  </button>
+                ))}
+              </div>
+              {addType === "xxmi" ? (
+                <>
+                  <p className="confirm-text">选择该游戏的 <strong>Mods</strong> 文件夹（例如 <code>XXMI MODS\EndField Game\Mods</code>）。程序会根据上级目录名识别内置游戏，无法识别时以目录名创建自定义游戏。</p>
+                  <div className="modal-actions">
+                    <button onClick={() => setAddOpen(false)}>取消</button>
+                    <button className="primary" onClick={() => { setAddOpen(false); onAddGame(); }}>选择 Mods 文件夹</button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <label style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    <span>游戏名称</span>
+                    <input className="import-name-input" value={pakName} maxLength={40} placeholder="例如：某某游戏" onChange={(e) => setPakName(e.target.value)} />
+                  </label>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    <span>Mod 仓库</span>
+                    <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                      <span className="download-dir-path" style={{ flex: 1, minWidth: 0 }} title={pakRepo}>{pakRepo || "（尚未选择）"}</span>
+                      <button type="button" className="panel-btn" onClick={() => void choosePakRepo()}>📁 选择文件夹</button>
+                    </div>
+                  </div>
+                  <p className="confirm-text">本管理器对 PAK Mod 采用 <strong>Windows 目录联接（Junction）</strong>方式管理：Mod 实体统一存放在 <strong>Mod 仓库</strong>中（每个角色一个子文件夹，每个 Mod 一个文件夹）；启用时，在 <strong>Mod 实际生效位置</strong>（游戏读取 PAK Mod 的目录，设置中称为「Mod 生效目录」）为已启用的 Mod 建立指向仓库的目录联接，停用时移除联接。因此需要分别设置 Mod 仓库与 Mod 实际生效位置：添加时先选择一个已存在的独立文件夹作为 Mod 仓库，添加后会被引导去系统设置选择 Mod 实际生效位置。</p>
+                  {addError && <p role="alert">{addError}</p>}
+                  <div className="modal-actions">
+                    <button disabled={addBusy} onClick={() => setAddOpen(false)}>取消</button>
+                    <button className="primary" disabled={addBusy || !pakName.trim() || !pakRepo} onClick={() => void submitPakGame()}>{addBusy ? "添加中…" : "添加游戏"}</button>
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -5541,7 +5794,7 @@ function AboutView() {
   const AUTHOR_URL = "https://github.com/KobayashiWakaba1211";
   // 版本号从运行时读取（tauri.conf.json 的 version），避免手动同步遗漏；
   // 读取失败时回退到打包时的常量（tauri build 会注入 TAURI_ENV_* ？不可靠，故再留一份手写兜底）
-  const FALLBACK_VERSION = "0.4.3";
+  const FALLBACK_VERSION = "0.5.0";
   const [appVersion, setAppVersion] = useState(FALLBACK_VERSION);
 
   // 完整许可清单：悬浮预览 + 点击打开 txt
@@ -5992,12 +6245,18 @@ function SettingsView({
   onChangeDownloadDir,
   activeGameName,
   activeGameId,
+  isPak,
+  activeGame,
   pakActive,
   pakRoot,
   onPakRootChange,
   pakDisabled,
   pakPathError,
   onPakDisabledChange,
+  onChangePakRepo,
+  onSelectPakActiveDir,
+  onSelectPakLauncher,
+  onClearPakLauncher,
   activeModsPath,
   onChangeModsPath,
   xxmiPath,
@@ -6009,12 +6268,22 @@ function SettingsView({
   onChangeDownloadDir: () => void;
   activeGameName: string;
   activeGameId: string;
+  isPak: boolean;
+  activeGame: Game | null;
   pakActive: string;
   pakRoot: string;
   onPakRootChange: (path: string) => void;
   pakDisabled: string;
   pakPathError: string;
   onPakDisabledChange: (path: string) => void;
+  /** 自定义 PAK 游戏：更改 Mod 仓库 */
+  onChangePakRepo: () => void;
+  /** 自定义 PAK 游戏：选择/更改 Mod 生效目录 */
+  onSelectPakActiveDir: () => void;
+  /** 自定义 PAK 游戏：选择启动程序 */
+  onSelectPakLauncher: () => void;
+  /** 自定义 PAK 游戏：清除启动程序 */
+  onClearPakLauncher: () => void;
   activeModsPath: string;
   onChangeModsPath: () => void;
   xxmiPath: string;
@@ -6167,7 +6436,7 @@ function SettingsView({
       <div className="settings-section">
         <h3 className="settings-section-title">当前游戏：{activeGameName}</h3>
         <div className="persist-card">
-          {activeGameId !== "neverness" && <div className="persist-row download-dir-row">
+          {!isPak && <div className="persist-row download-dir-row">
             <span className="download-dir-label">
               Mods 文件夹：
               <strong className="download-dir-path" title={activeModsPath}>
@@ -6178,7 +6447,7 @@ function SettingsView({
               📁 更改文件夹
             </button>
           </div>}
-          {activeGameId !== "neverness" && <div className="persist-row download-dir-row">
+          {!isPak && <div className="persist-row download-dir-row">
             <span className="download-dir-label">
               游戏程序路径：
               <strong className="download-dir-path" title={launchConfig?.game_path}>
@@ -6203,7 +6472,18 @@ function SettingsView({
             {pakRootSelectionError && <p role="alert">{pakRootSelectionError}</p>}
             {pakPathError && <p role="alert">{pakPathError}</p>}
           </>}
-          {activeGameId !== "neverness" && <p className="persist-desc">
+          {isPak && activeGameId !== "neverness" && <>
+            <div className="persist-row download-dir-row"><span className="download-dir-label">游戏名称：<strong className="download-dir-path" title={activeGameName}>{activeGameName}</strong></span></div>
+            <div className="persist-row download-dir-row"><span className="download-dir-label">Mod 仓库：<strong className="download-dir-path" title={pakDisabled}>{pakDisabled || "（尚未设置）"}</strong></span><button className="panel-btn" onClick={onChangePakRepo}>📁 更改</button></div>
+            <div className="persist-row download-dir-row"><span className="download-dir-label">Mod 生效目录：<strong className="download-dir-path" title={pakActive}>{pakActive || "（尚未选择）"}</strong></span><button className="panel-btn" onClick={onSelectPakActiveDir}>{pakActive ? "📁 更改" : "📁 选择"}</button></div>
+            {pakPathError && <p role="alert">{pakPathError}</p>}
+            <div className="persist-desc pak-path-hints">
+              <div>Mod 仓库：存放全部 Mod 实体的独立文件夹（每个角色一个子文件夹，每个 Mod 一个文件夹）。</div>
+              <div>Mod 生效目录：游戏实际读取 PAK Mod 的目录，不同游戏位置不同，请自行选择已存在的文件夹。启用/停用时，程序会在该目录下创建或移除指向仓库的 Windows 目录联接。</div>
+              <div>Mod 仓库与生效目录必须互不包含；新旧生效目录也不能互相包含。更改生效目录时，旧目录中指向仓库的联接会自动迁移到新目录；更改仓库时，生效目录中的联接会自动重连到新仓库中相同相对路径的 Mod（不移动 Mod 文件本身）。</div>
+            </div>
+          </>}
+          {!isPak && <p className="persist-desc">
             以上两项<strong>跟随当前游戏切换</strong>，换游戏后会自动显示对应游戏的配置。
             Mods 文件夹请选择该游戏目录下的 <strong>Mods</strong> 文件夹，例如{" "}
             <code>XXMI MODS\EndField Game\Mods</code>；游戏程序路径留空时会自动从 XXMI Launcher 配置推断。
@@ -6211,7 +6491,7 @@ function SettingsView({
         </div>
       </div>
 
-      {activeGameId !== "neverness" && <div className="settings-section">
+      {!isPak && <div className="settings-section">
         <h3 className="settings-section-title">启动设置：{activeGameName}</h3>
         <div className="persist-card">
           {(launchConfig?.supported_modes ?? []).includes("GIML") && (
@@ -6263,6 +6543,16 @@ function SettingsView({
           <p className="persist-desc"><a className="aurora-download-link" href="https://gamebanana.com/tools/22803" onClick={(event) => { event.preventDefault(); void openUrl("https://gamebanana.com/tools/22803").catch((error) => setAuroraError(`打开下载页面失败：${String(error)}`)); }}>下载 Aurora Launcher</a></p>
           {auroraError && <p role="alert">{auroraError}</p>}
         </div>
+      </div> : isPak ? <div className="settings-section">
+        <h3 className="settings-section-title">Mod 启动器（可选）</h3>
+        <div className="persist-card">
+          <div className="persist-row download-dir-row">
+            <span className="download-dir-label">启动程序：<strong className="download-dir-path" title={activeGame?.pak_launcher || ""}>{activeGame?.pak_launcher || "（未设置，左侧栏不显示启动按钮）"}</strong></span>
+            <button className="panel-btn" onClick={onSelectPakLauncher}>📁 选择</button>
+            {activeGame?.pak_launcher && <button className="panel-btn" onClick={onClearPakLauncher}>清除</button>}
+          </div>
+          <p className="persist-desc">自定义 PAK 游戏的启动功能默认不启用。选择启动程序后，左侧栏会显示启动按钮；管理器只负责启动你选择的程序，不对程序类型作限制（可选 exe / bat / cmd / lnk）。</p>
+        </div>
       </div> : <div className="settings-section">
         <h3 className="settings-section-title">XXMI Launcher（全局）</h3>
         <div className="persist-card">
@@ -6304,7 +6594,7 @@ function SettingsView({
         </div>
       </div>
 
-      {activeGameId !== "neverness" && <div className="settings-section">
+      {!isPak && <div className="settings-section">
         <h3 className="settings-section-title">Persist Bridge 已暂时移除</h3>
         <div className="persist-card">
           <p className="persist-desc" role="alert">
@@ -6434,7 +6724,10 @@ function OverlayHotkeyCard() {
 
 type PakEntry = { character: string; name: string; enabled: boolean; groups: number; error: string | null; conflict: boolean; modified: number; cover: string };
 
-function NevernessCharactersView({ skinsCatalog, cardSize, active, disabled, pathError, onSettings, dropped, onDropHandled, updateKeys, checkingUpdates, onCheckUpdates }: { skinsCatalog: Record<string, { characters: any[] }>; cardSize: number; active: string; disabled: string; pathError: string; onSettings: () => void; dropped: string[]; onDropHandled: () => void; updateKeys: string[]; checkingUpdates: boolean; onCheckUpdates: (force?: boolean) => void }) {
+function NevernessCharactersView({ gameId, skinsCatalog, cardSize, active, disabled, pathError, onSettings, dropped, onDropHandled, updateKeys, checkingUpdates, onCheckUpdates }: { gameId: string; skinsCatalog: Record<string, { characters: any[] }>; cardSize: number; active: string; disabled: string; pathError: string; onSettings: () => void; dropped: string[]; onDropHandled: () => void; updateKeys: string[]; checkingUpdates: boolean; onCheckUpdates: (force?: boolean) => void }) {
+  // 异环（内置）与自定义 PAK 游戏共用本视图：默认角色初始化仅异环有，Mod 自定义排序按游戏隔离存储
+  const isNevernessGame = gameId === "neverness";
+  const orderKey = (name: string) => (isNevernessGame ? `emm.pak.order.${name}` : `emm.pak.order.${gameId}.${name}`);
   const [entries, setEntries] = useState<PakEntry[]>([]);
   const [selected, setSelected] = useState("");
   const [importSource, setImportSource] = useState("");
@@ -6480,9 +6773,9 @@ function NevernessCharactersView({ skinsCatalog, cardSize, active, disabled, pat
     let alive = true;
     setPakSection("base"); setSelectedMod("");
     Promise.all([invoke<CharacterSection[]>("list_sections", { character: selected }), invoke<Record<string, string>>("get_mod_sections"), invoke<Record<string, string>>("get_mod_notes")]).then(([sections, assignments, notes]) => { if (alive) { setPakSections(sections); setPakAssignments(assignments); setPakNotes(notes); } }).catch((e) => { if (alive) setError(String(e)); });
-    try { const stored = JSON.parse(localStorage.getItem(`emm.pak.order.${selected}`) || "[]"); setPakOrder(Array.isArray(stored) ? stored.filter((x): x is string => typeof x === "string") : []); } catch { setPakOrder([]); }
+    try { const stored = JSON.parse(localStorage.getItem(orderKey(selected)) || "[]"); setPakOrder(Array.isArray(stored) ? stored.filter((x): x is string => typeof x === "string") : []); } catch { setPakOrder([]); }
     return () => { alive = false; };
-  }, [selected]);
+  }, [selected, gameId]);
   const [characterFolders, setCharacterFolders] = useState<string[]>([]);
   const [characterCovers, setCharacterCovers] = useState<Record<string, string>>({});
   const revision = useRef(0);
@@ -6493,7 +6786,7 @@ function NevernessCharactersView({ skinsCatalog, cardSize, active, disabled, pat
     try {
       const initKey = `emm.pak.defaults.v1.${a.toLocaleLowerCase()}|${d.toLocaleLowerCase()}`;
       let initWarning = "";
-      if (localStorage.getItem(initKey) !== "done") {
+      if (isNevernessGame && localStorage.getItem(initKey) !== "done") {
         try {
           await invoke("pak_initialize_characters", { repo: d });
           localStorage.setItem(initKey, "done");
@@ -6581,7 +6874,7 @@ function NevernessCharactersView({ skinsCatalog, cardSize, active, disabled, pat
     const mods = entries.filter((entry) => entry.character === name).map((entry): ModEntry => ({ name: entry.name, character: name, folder_name: entry.name, enabled: entry.enabled, rel_path: `${name}/${entry.name}`, has_cover: false, cover: "", modified: 0, hashes: [] }));
     return { name, mods, cover: characterCovers[name] || "", enabled_count: mods.filter((mod) => mod.enabled).length, total_count: mods.length, pinyin: "", pinyin_initials: "" };
   });
-  const officialPakSkins = findCharacterSkins(skinsCatalog, "neverness", selected);
+  const officialPakSkins = findCharacterSkins(skinsCatalog, gameId, selected);
   const selectedEntries = entries.filter((e) => e.character === selected);
   const visibleEntries = selectedEntries.filter((e) => (pakAssignments[`${selected}/${e.name}`] || "base") === pakSection && e.name.toLowerCase().includes(modSearch.trim().toLowerCase())).sort((a, b) => {
     if (pakSort === "status") return Number(b.enabled) - Number(a.enabled) || a.name.localeCompare(b.name, "zh-CN");
@@ -6641,7 +6934,7 @@ function NevernessCharactersView({ skinsCatalog, cardSize, active, disabled, pat
         <div className="detail-header-right"><button className="gallery-btn" onClick={() => { const next = pakViewMode === "list" ? "gallery" : "list"; setPakViewMode(next); localStorage.setItem("qaqm.viewMode", next); }}>{pakViewMode === "list" ? "🖼 进入画廊" : "☰ 进入列表"}</button><button className="primary" onClick={() => void chooseImport()} disabled={busy || !active || !disabled}>＋ 导入 Mod</button></div>
       </div>
       <div className="sections-bar"><div className="sections-head"><span className="sections-title">外观分区</span><span className="sections-meta">{officialPakSkins.length} 款官方皮肤 · {1 + officialPakSkins.length + pakSections.length} 个分区</span><span className="sections-hint">切换仅筛选显示，不会自动启停</span></div><div className="sections-list">
-        {[{ id: "base", name: "原角色" }, ...pakSections].map((section) => { const members = selectedEntries.filter((entry) => (pakAssignments[`${selected}/${entry.name}`] || "base") === section.id); return <div key={section.id} className={`section-card ${pakSection === section.id ? "active" : ""}`} onClick={() => setPakSection(section.id)}><div className="section-cover">{section.id === "base" ? <Cover basePath="" character={selected} cover="" gameId="neverness" /> : <span className="section-cover-placeholder">＋</span>}</div><div className="section-info"><div className="section-name">{section.name}</div><div className="section-en">{section.id === "base" ? "Original" : "自定义"}</div><div className="section-stat">{members.filter((entry) => entry.enabled).length} 启用 · {members.length} Mod</div></div>{section.id !== "base" && <button className="section-del" title="删除分区，Mod 归回原角色" onClick={(e) => { e.stopPropagation(); void invoke("delete_section", { id: section.id }).then(() => { setPakSections((prev) => prev.filter((s) => s.id !== section.id)); setPakAssignments((prev) => Object.fromEntries(Object.entries(prev).filter(([, id]) => id !== section.id))); setPakSection("base"); }).catch((err) => setError(String(err))); }}>✕</button>}</div>; })}
+        {[{ id: "base", name: "原角色" }, ...pakSections].map((section) => { const members = selectedEntries.filter((entry) => (pakAssignments[`${selected}/${entry.name}`] || "base") === section.id); return <div key={section.id} className={`section-card ${pakSection === section.id ? "active" : ""}`} onClick={() => setPakSection(section.id)}><div className="section-cover">{section.id === "base" ? <Cover basePath="" character={selected} cover="" gameId={gameId} /> : <span className="section-cover-placeholder">＋</span>}</div><div className="section-info"><div className="section-name">{section.name}</div><div className="section-en">{section.id === "base" ? "Original" : "自定义"}</div><div className="section-stat">{members.filter((entry) => entry.enabled).length} 启用 · {members.length} Mod</div></div>{section.id !== "base" && <button className="section-del" title="删除分区，Mod 归回原角色" onClick={(e) => { e.stopPropagation(); void invoke("delete_section", { id: section.id }).then(() => { setPakSections((prev) => prev.filter((s) => s.id !== section.id)); setPakAssignments((prev) => Object.fromEntries(Object.entries(prev).filter(([, id]) => id !== section.id))); setPakSection("base"); }).catch((err) => setError(String(err))); }}>✕</button>}</div>; })}
         {officialPakSkins.map((skin) => { const members = selectedEntries.filter((entry) => pakAssignments[`${selected}/${entry.name}`] === skin.sectionId); return <div key={skin.sectionId} className={`section-card ${pakSection === skin.sectionId ? "active" : ""}`} title={skin.nameEn || skin.nameZh} onClick={() => setPakSection(skin.sectionId)}><div className="section-cover">{skin.image ? <img src={skin.image} alt={skin.nameZh} className="cover-img" /> : <span className="section-cover-placeholder">皮</span>}</div><div className="section-info"><div className="section-name">{skin.nameZh}</div><div className="section-en">{skin.nameEn || "官方皮肤"}</div><div className="section-stat">{members.filter((entry) => entry.enabled).length} 启用 · {members.length} Mod</div></div></div>; })}
         {addingPakSection ? <div className="section-card adding"><input autoFocus value={newPakSection} maxLength={20} placeholder="分区名称" onChange={(e) => setNewPakSection(e.target.value)} onBlur={() => setAddingPakSection(false)} onKeyDown={(e) => { if (e.key === "Escape") setAddingPakSection(false); if (e.key === "Enter" && newPakSection.trim()) { const name = newPakSection.trim(); void invoke<CharacterSection>("add_section", { character: selected, name }).then((section) => { setPakSections((prev) => [...prev, section]); setPakSection(section.id); setNewPakSection(""); setAddingPakSection(false); }).catch((err) => setError(String(err))); } }} /></div> : <button className="section-card add-section" onClick={() => { setNewPakSection(""); setAddingPakSection(true); }}><span>＋</span><span>新增分区</span><span className="add-sub">名称自定义</span></button>}
       </div></div>
@@ -6655,7 +6948,7 @@ function NevernessCharactersView({ skinsCatalog, cardSize, active, disabled, pat
         <div className={pakViewMode === "gallery" ? "gallery-grid" : undefined}>
         {visibleEntries.map((entry) => {
           const key = `${entry.name}/${entry.enabled}`;
-          const moveOrder = (delta: number) => { const all = [...pakOrder.filter((name) => selectedEntries.some((item) => item.name === name)), ...selectedEntries.map((item) => item.name).filter((name) => !pakOrder.includes(name))]; const index = all.indexOf(entry.name); const next = index + delta; if (index < 0 || next < 0 || next >= all.length) return; [all[index], all[next]] = [all[next], all[index]]; try { localStorage.setItem(`emm.pak.order.${selected}`, JSON.stringify(all)); setPakOrder(all); } catch (err) { setError(String(err)); } };
+          const moveOrder = (delta: number) => { const all = [...pakOrder.filter((name) => selectedEntries.some((item) => item.name === name)), ...selectedEntries.map((item) => item.name).filter((name) => !pakOrder.includes(name))]; const index = all.indexOf(entry.name); const next = index + delta; if (index < 0 || next < 0 || next >= all.length) return; [all[index], all[next]] = [all[next], all[index]]; try { localStorage.setItem(orderKey(selected), JSON.stringify(all)); setPakOrder(all); } catch (err) { setError(String(err)); } };
           const toggleControl = <label className="switch" onClick={(e) => e.stopPropagation()} title={entry.conflict ? "同名冲突" : entry.error || "通过目录映射启用或停用"}><input type="checkbox" checked={entry.enabled} disabled={busy || entry.conflict || !!entry.error} onChange={() => void toggle(entry)} /><span className="slider" /></label>;
           return pakViewMode === "gallery" ? <div className={`gallery-card ${entry.enabled ? "enabled" : "disabled"} ${key === selectedMod ? "selected" : ""}`} key={key} onClick={() => setSelectedMod(key)}><div className="gallery-cover">{entry.cover ? <Cover key={`${key}-${pakCoverBust}`} basePath={disabled} character={entry.character} cover={`${entry.name}/${entry.cover}`} bust={pakCoverBust} /> : <span className="gallery-cover-placeholder">🖼️</span>}</div><div className="gallery-card-bar"><span className="gallery-card-name">{entry.name}</span>{toggleControl}</div></div> : <div className={`detail-mod-row ${entry.enabled ? "on" : "off"} ${key === selectedMod ? "active" : ""}`} key={key} onClick={() => setSelectedMod(key)}>{toggleControl}<div className="row-info"><div className="row-name">{entry.name}</div><div className="row-sub">{entry.conflict ? "映射冲突，请检查生效目录" : entry.error ? `异常：${entry.error}` : `${entry.enabled ? "已映射" : "未映射"} · ${entry.groups} 组 PAK 文件`}</div></div>{pakSort === "custom" && <span onClick={(e) => e.stopPropagation()}><button onClick={() => moveOrder(-1)} title="上移">↑</button><button onClick={() => moveOrder(1)} title="下移">↓</button></span>}<button className="row-delete" disabled={busy || entry.conflict} title={entry.conflict ? "请先处理同名冲突" : "删除此 Mod（移入回收站）"} onClick={(e) => { e.stopPropagation(); setError(""); setDeletingPak(entry); }}>✕</button></div>;
         })}
@@ -6668,12 +6961,12 @@ function NevernessCharactersView({ skinsCatalog, cardSize, active, disabled, pat
     {deletingPak && <div className="modal-overlay" onClick={() => { if (!busy) setDeletingPak(null); }}><div className="confirm-modal" onClick={(e) => e.stopPropagation()}><div className="confirm-icon">⚠️</div><h3 className="confirm-title">确认删除</h3><p className="confirm-text">将「{deletingPak.name}」整个文件夹移入回收站？</p><p className="confirm-text">位置：{disabled}\\{deletingPak.character}\\{deletingPak.name}</p><p className="hint">包含文件夹内所有文件。回收站不可用或空间不足时操作可能失败；不会改为永久删除。</p>{error && <p role="alert">{error}</p>}<div className="confirm-actions"><button className="confirm-primary" disabled={busy} onClick={() => void deletePak()}>{busy ? "处理中…" : "移入回收站"}</button><button className="confirm-cancel" disabled={busy} onClick={() => setDeletingPak(null)}>取消</button></div></div></div>}
     {importSource && <ImportDialog key={importSource} items={importList} characters={names} busy={busy} pakMode error={error} onCancel={() => { if (!busy) { setImportSource(""); setImportList([]); setError(""); } }} onConfirm={(list) => void importFolder(list)} />}
   </div>;
-  return <><CharactersView groups={pakGroups} gameId="neverness" skinsCatalog={skinsCatalog} modsPath={disabled} selectedChar="" onSelect={setSelected} onRename={(oldName, newName) => { void (async () => {
+  return <><CharactersView groups={pakGroups} gameId={gameId} skinsCatalog={skinsCatalog} modsPath={disabled} selectedChar="" onSelect={setSelected} onRename={(oldName, newName) => { void (async () => {
     if (names.some((name) => name.toLocaleLowerCase() === newName.toLocaleLowerCase())) { setError("角色名称已存在"); return; }
     try {
       await invoke("pak_rename_character", { repo: disabled, active, oldName, newName });
-      const oldOrder = localStorage.getItem(`emm.pak.order.${oldName}`);
-      if (oldOrder && !localStorage.getItem(`emm.pak.order.${newName}`)) localStorage.setItem(`emm.pak.order.${newName}`, oldOrder);
+      const oldOrder = localStorage.getItem(orderKey(oldName));
+      if (oldOrder && !localStorage.getItem(orderKey(newName))) localStorage.setItem(orderKey(newName), oldOrder);
       await refresh();
     } catch (e) { setError(`角色重命名失败：${String(e)}`); }
   })(); }} onAddCharacter={(name) => {

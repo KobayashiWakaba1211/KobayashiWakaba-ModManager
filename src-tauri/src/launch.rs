@@ -23,11 +23,12 @@ pub fn importer_name(game_id: &str) -> &'static str {
 }
 
 /// 该游戏支持的启动模式列表（复刻 QAQM 的 supportedLaunchModes）
-/// 原神用 GIML（加壳启动器）替代原来的 GIMI 注入模式。
-pub fn supported_modes(game_id: &str) -> Vec<String> {
-    if game_id == "neverness" {
+/// 原神用 GIML（加壳启动器）替代原来的 GIMI 注入模式；PAK 游戏不使用 XXMI 启动模式。
+pub fn supported_modes(game: &Game) -> Vec<String> {
+    if crate::config::is_pak_game(game) {
         return vec![];
     }
+    let game_id = game.id.as_str();
     if game_id == "GenshinImpact" {
         return vec!["GIML".to_string(), "XXMI".to_string()];
     }
@@ -305,6 +306,30 @@ pub fn launch_aurora(path: &str) -> Result<(), String> {
     start_via_windows(path, "")
 }
 
+/// 启动用户为 PAK 游戏选择的启动程序（不限制程序类型，只要求是已存在的文件；不附加参数）。
+pub fn launch_program(path: &str) -> Result<(), String> {
+    let path = path.trim();
+    if path.is_empty() { return Err("尚未选择启动程序，请先在系统设置中选择".into()); }
+    let program = Path::new(path);
+    if !program.is_absolute() || !program.is_file() {
+        return Err("启动程序不存在或路径无效".into());
+    }
+    let is_exe = program.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+    if is_exe {
+        return start_via_windows(path, "");
+    }
+    // 非 exe（bat / cmd / lnk 等）走 ShellExecute，由系统按文件关联打开
+    #[cfg(windows)]
+    {
+        let dir = program.parent().unwrap_or_else(|| Path::new(""));
+        start_via_shell_execute(path, &[], dir, false)
+    }
+    #[cfg(not(windows))]
+    {
+        Err("仅 Windows 支持启动该类型的程序".into())
+    }
+}
+
 /// 把参数列表拼成 ShellExecute 用的命令行字符串（含空白的参数加引号）
 #[cfg(any(windows, test))]
 fn join_shell_args(argv: &[String]) -> String {
@@ -474,9 +499,17 @@ mod tests {
 
     #[test]
     fn test_supported_modes() {
-        assert_eq!(supported_modes("endfield"), vec!["EFMI", "XXMI"]);
-        assert_eq!(supported_modes("GenshinImpact"), vec!["GIML", "XXMI"]);
-        assert_eq!(supported_modes("custom"), vec!["XXMI"]);
+        let endfield = crate::builtin_game("endfield", "明日方舟终末地");
+        let genshin = crate::builtin_game("GenshinImpact", "原神");
+        let custom = crate::builtin_game("custom", "自定义");
+        let neverness = crate::builtin_game("neverness", "异环");
+        let mut pak = custom.clone();
+        pak.kind = "pak".into();
+        assert_eq!(supported_modes(&endfield), vec!["EFMI", "XXMI"]);
+        assert_eq!(supported_modes(&genshin), vec!["GIML", "XXMI"]);
+        assert_eq!(supported_modes(&custom), vec!["XXMI"]);
+        assert!(supported_modes(&neverness).is_empty());
+        assert!(supported_modes(&pak).is_empty());
     }
 
     #[test]

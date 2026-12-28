@@ -721,19 +721,29 @@ pub async fn market_download(
     let is_pak = pak_disabled.is_some();
     let cfg_snapshot = crate::config::load_config();
     // 在开始下载前锁定目标游戏 ID，避免下载途中切换游戏导致市场来源记错游戏
-    let target_game_id = if is_pak {
-        "neverness".to_string()
-    } else {
-        game_id
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| cfg_snapshot.active_game_id.clone())
-    };
-    if !is_pak && target_game_id == "neverness" {
-        return Err("异环 Mod 必须使用 PAK 安装流程".into());
+    let target_game_id = game_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if is_pak {
+                "neverness".to_string()
+            } else {
+                cfg_snapshot.active_game_id.clone()
+            }
+        });
+    let target_is_pak = cfg_snapshot
+        .games
+        .iter()
+        .find(|g| g.id == target_game_id)
+        .is_some_and(crate::config::is_pak_game);
+    if !is_pak && target_is_pak {
+        return Err("该游戏的 Mod 必须使用 PAK 安装流程".into());
+    }
+    if is_pak && !target_is_pak {
+        return Err("当前游戏不是 PAK 类型，无法使用 PAK 安装流程".into());
     }
     if is_pak && !["zip", "7z", "rar"].iter().any(|ext| std::path::Path::new(&filename).extension().is_some_and(|value| value.eq_ignore_ascii_case(ext))) {
-        return Err("异环市场安装支持 ZIP、7z 和 RAR 压缩包".into());
+        return Err("PAK 市场安装支持 ZIP、7z 和 RAR 压缩包".into());
     }
     let filename = sanitize_filename(&filename);
     if filename.is_empty() {
@@ -896,7 +906,7 @@ pub async fn market_download(
                 return Err(format!("Mod 已安装到 {character}/{installed}，但市场来源记录保存失败，更新检测不可用：{e}"));
             }
         } else if is_pak {
-            return Err(format!("Mod 已安装到 {character}/{installed}，但未找到异环配置，无法记录市场来源"));
+            return Err(format!("Mod 已安装到 {character}/{installed}，但未找到目标游戏配置，无法记录市场来源"));
         }
     }
 

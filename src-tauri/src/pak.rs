@@ -226,17 +226,42 @@ fn segment(value: &str) -> Result<&str, String> {
 
 fn repo_only(repo: &str) -> Result<PathBuf, String> {
     let trimmed = repo.trim();
-    if trimmed.is_empty() { return Err("尚未配置异环 Mod 仓库目录".into()); }
+    if trimmed.is_empty() { return Err("尚未配置 Mod 仓库目录".into()); }
     let r = fs::canonicalize(trimmed).map_err(|e| format!("无法访问 Mod 仓库目录: {e}"))?;
     let meta = fs::symlink_metadata(&r).map_err(|e| format!("读取 Mod 仓库目录失败: {e}"))?;
     if !meta.is_dir() || is_link(&meta) { return Err("Mod 仓库目录必须是普通文件夹".into()); }
     Ok(r)
 }
 
+/// 校验并规范化用户选择的普通文件夹路径（用于 PAK 游戏的仓库 / 生效目录），返回去掉 `\\?\` 前缀的路径。
+pub fn validate_plain_dir(input: &str, label: &str) -> Result<String, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() { return Err(format!("尚未选择{label}")); }
+    let path = fs::canonicalize(trimmed).map_err(|e| format!("无法访问{label}: {e}"))?;
+    let meta = fs::symlink_metadata(&path).map_err(|e| format!("读取{label}失败: {e}"))?;
+    if !meta.is_dir() || is_link(&meta) { return Err(format!("{label}必须是普通文件夹")); }
+    let text = path.to_string_lossy();
+    let clean = text
+        .strip_prefix(r"\\?\")
+        .filter(|rest| !rest.to_ascii_uppercase().starts_with(r"UNC\"))
+        .unwrap_or(&text);
+    Ok(clean.to_string())
+}
+
+/// 确保 Mod 仓库与游戏生效目录互不包含（两者都必须已存在）。
+pub fn ensure_disjoint(repo: &str, active: &str) -> Result<(), String> {
+    let r = fs::canonicalize(repo).map_err(|e| format!("无法访问 Mod 仓库目录: {e}"))?;
+    let a = fs::canonicalize(active).map_err(|e| format!("无法访问 Mod 生效目录: {e}"))?;
+    if a.starts_with(&r) || r.starts_with(&a) {
+        return Err("Mod 仓库目录和游戏生效目录必须是互不包含的目录".into());
+    }
+    Ok(())
+}
+
 fn roots(repo: &str, active: &str) -> Result<(PathBuf, PathBuf), String> {
     let r = repo_only(repo)?;
     let active_trimmed = active.trim();
-    if active_trimmed.is_empty() { return Err("尚未配置异环游戏根目录".into()); }
+    if active_trimmed.is_empty() { return Err("尚未配置游戏生效目录".into()); }
     let a = match fs::canonicalize(active_trimmed) {
         Ok(path) => {
             let meta = fs::symlink_metadata(&path).map_err(|e| format!("读取生效目录失败: {e}"))?;
@@ -510,6 +535,14 @@ mod junction {
         Ok(Some((tag, stripped.to_string())))
     }
 
+    /// 读取目录联接的原始目标路径（已去掉 `\??\` 前缀）；不是挂载点联接时返回 None。
+    pub(super) fn read_junction_target(link_path: &Path) -> Result<Option<String>, String> {
+        match read_reparse_point(link_path)? {
+            Some((tag, target)) if tag == IO_REPARSE_TAG_MOUNT_POINT && !target.is_empty() => Ok(Some(target)),
+            _ => Ok(None),
+        }
+    }
+
     pub(super) fn inspect_active_slot(slot_path: &Path, repo_root: &Path) -> Result<ActiveSlot, String> {
         let meta = match fs::symlink_metadata(slot_path) {
             Ok(meta) => meta,
@@ -570,6 +603,7 @@ mod junction {
     use super::*;
     pub(super) fn ensure_ntfs_volume(_path: &Path) -> Result<(), String> { Err("仅 Windows 支持 NTFS 目录联接".into()) }
     pub(super) fn create_junction(_link_path: &Path, _target_dir: &Path) -> Result<(), String> { Err("仅 Windows 支持 NTFS 目录联接".into()) }
+    pub(super) fn read_junction_target(_link_path: &Path) -> Result<Option<String>, String> { Ok(None) }
     pub(super) fn inspect_active_slot(_slot_path: &Path, _repo_root: &Path) -> Result<ActiveSlot, String> { Err("仅 Windows 支持 NTFS 目录联接".into()) }
     pub(super) fn remove_junction(_link_path: &Path, _repo_root: &Path) -> Result<(), String> { Err("仅 Windows 支持 NTFS 目录联接".into()) }
 }
@@ -580,6 +614,320 @@ fn cleanup_empty_active_char_dir(active_root: &Path, character: &str) {
         if meta.is_dir() && !is_link(&meta) {
             let _ = fs::remove_dir(&char_dir);
         }
+    }
+}
+
+fn cleanup_empty_dir(dir: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if meta.is_dir() && !is_link(&meta) {
+            let _ = fs::remove_dir(dir);
+        }
+    }
+}
+
+/// 路径比较用的规范化：统一反斜杠、去掉 `\\?\` / `\??\` / UNC 前缀、去尾部斜杠（不改大小写）。
+fn normalize_win_path(path: &str) -> String {
+    let mut text = path.trim().replace('/', "\\");
+    for prefix in [r"\\?\UNC\", r"\\?\", r"\??\UNC\", r"\??\"] {
+        if text.len() > prefix.len() && text[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            text = text[prefix.len()..].to_string();
+            break;
+        }
+    }
+    while text.len() > 1 && text.ends_with('\\') {
+        text.pop();
+    }
+    text
+}
+
+/// 若 `target` 严格位于 `root` 之内，返回相对路径（保留原大小写）；否则返回 None。
+fn relative_under(target: &str, root: &str) -> Option<String> {
+    let target = normalize_win_path(target);
+    let root = normalize_win_path(root);
+    if root.is_empty() {
+        return None;
+    }
+    let target_low = target.to_ascii_lowercase();
+    let root_low = root.to_ascii_lowercase();
+    let rest = target_low.strip_prefix(&root_low)?.strip_prefix('\\')?;
+    if rest.is_empty() {
+        return None;
+    }
+    // ascii 小写不改变字节长度，可直接按字节切回原大小写
+    let rel = &target[target.len() - rest.len()..];
+    if rel.split('\\').any(|seg| seg.is_empty() || seg == "." || seg == "..") {
+        return None;
+    }
+    Some(rel.to_string())
+}
+
+/// 便于比较的规范路径：存在时取 canonicalize 并去掉 `\\?\` 前缀，否则只做字符串规范化。
+fn canonical_plain(path: &str) -> String {
+    match fs::canonicalize(path) {
+        Ok(p) => {
+            let stripped = junction::strip_verbatim_prefix(&p);
+            normalize_win_path(&stripped.to_string_lossy())
+        }
+        Err(_) => normalize_win_path(path),
+    }
+}
+
+/// 确保新旧生效目录不互相包含（相等不算嵌套）。
+pub fn ensure_not_nested(old_path: &str, new_path: &str) -> Result<(), String> {
+    let old = canonical_plain(old_path);
+    let new = canonical_plain(new_path);
+    if relative_under(&old, &new).is_some() || relative_under(&new, &old).is_some() {
+        return Err("新的 Mod 生效目录不能与旧的 Mod 生效目录互相包含".into());
+    }
+    Ok(())
+}
+
+/// 更改仓库 / 生效目录后自动重连联接的结果。
+#[derive(Debug, Default, serde::Serialize)]
+pub struct PakRelinkOutcome {
+    /// 已重新连接 / 迁移的联接数量
+    pub linked: usize,
+    /// 因新仓库中没有对应 Mod 而移除的联接数量
+    pub removed: usize,
+    /// 被移除联接的「角色/Mod」列表
+    pub removed_items: Vec<String>,
+    /// 未能自动处理的项（含原因）
+    pub skipped: Vec<String>,
+}
+
+/// 生效目录 / 仓库路径变更命令的返回：保存后的路径 + 联接自动处理结果。
+#[derive(Debug, serde::Serialize)]
+pub struct PakPathResult {
+    pub path: String,
+    pub relink: PakRelinkOutcome,
+}
+
+/// 列出根目录下真实的角色级文件夹（不跟随链接）。
+fn real_role_dirs(root: &Path) -> Vec<(String, PathBuf)> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir(root) else { return out };
+    for entry in entries.flatten() {
+        let Ok(meta) = fs::symlink_metadata(entry.path()) else { continue };
+        if meta.is_dir() && !is_link(&meta) {
+            out.push((entry.file_name().to_string_lossy().into_owned(), entry.path()));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// 更改 Mod 仓库后调用：把生效目录中指向旧仓库的联接重连到新仓库中相同相对路径的 Mod；
+/// 新仓库没有对应 Mod 的联接会被移除。只操作本管理器创建的目录联接，不移动任何 Mod 文件。
+pub fn relink_active_for_repo_change(active: &Path, old_repo: &str, new_repo: &str) -> PakRelinkOutcome {
+    let mut out = PakRelinkOutcome::default();
+    if !active.is_dir() {
+        return out;
+    }
+    let old_root = canonical_plain(old_repo);
+    let new_root = canonical_plain(new_repo);
+    if old_root.is_empty() || new_root.eq_ignore_ascii_case(&old_root) {
+        return out;
+    }
+    for (role, role_dir) in real_role_dirs(active) {
+        let Ok(entries) = fs::read_dir(&role_dir) else { continue };
+        for entry in entries.flatten() {
+            let slot = entry.path();
+            let label = format!("{role}/{}", entry.file_name().to_string_lossy());
+            let Ok(meta) = fs::symlink_metadata(&slot) else { continue };
+            if !is_link(&meta) {
+                continue;
+            }
+            let target = match junction::read_junction_target(&slot) {
+                Ok(Some(target)) => target,
+                Ok(None) => {
+                    out.skipped.push(format!("{label}（不是目录联接，未改动）"));
+                    continue;
+                }
+                Err(e) => {
+                    out.skipped.push(format!("{label}（读取联接失败：{e}）"));
+                    continue;
+                }
+            };
+            // 不是指向旧仓库的联接（外部链接等）保持原样
+            let Some(rel) = relative_under(&target, &old_root) else { continue };
+            let new_target = Path::new(&new_root).join(&rel);
+            let target_ok = fs::symlink_metadata(&new_target)
+                .map(|m| m.is_dir() && !is_link(&m))
+                .unwrap_or(false);
+            if !target_ok {
+                match fs::remove_dir(&slot) {
+                    Ok(()) => {
+                        out.removed += 1;
+                        out.removed_items.push(label);
+                    }
+                    Err(e) => out.skipped.push(format!("{label}（新仓库无对应 Mod，移除旧联接失败：{e}）")),
+                }
+                continue;
+            }
+            if let Err(e) = fs::remove_dir(&slot) {
+                out.skipped.push(format!("{label}（移除旧联接失败：{e}）"));
+                continue;
+            }
+            match junction::create_junction(&slot, &new_target) {
+                Ok(()) => out.linked += 1,
+                Err(e) => {
+                    // 尽力恢复原联接，避免留下缺失
+                    let restored = junction::create_junction(&slot, Path::new(&target)).is_ok();
+                    out.skipped.push(format!(
+                        "{label}（重连失败：{e}{}）",
+                        if restored { "，已恢复原联接" } else { "，原联接已移除" }
+                    ));
+                }
+            }
+        }
+        cleanup_empty_dir(&role_dir);
+    }
+    out
+}
+
+/// 更改 Mod 生效目录后调用：把旧生效目录中指向本仓库的联接迁移到新生效目录（在新目录重建联接并移除旧联接）。
+/// 仓库文件不动；新目录中已有同名实体文件夹/其它联接时跳过该项并保留旧联接。
+pub fn migrate_active_junctions(old_active: &Path, new_active: &Path, repo: &str) -> PakRelinkOutcome {
+    let mut out = PakRelinkOutcome::default();
+    let old_root = canonical_plain(&old_active.to_string_lossy());
+    let new_root = canonical_plain(&new_active.to_string_lossy());
+    if !old_active.is_dir() || old_root.is_empty() || new_root.eq_ignore_ascii_case(&old_root) {
+        return out;
+    }
+    let repo_root = canonical_plain(repo);
+    if repo_root.is_empty() {
+        return out;
+    }
+    if relative_under(&new_root, &old_root).is_some() || relative_under(&old_root, &new_root).is_some() {
+        out.skipped.push("新旧生效目录互相包含，未自动迁移联接".into());
+        return out;
+    }
+    let new_active_path = Path::new(&new_root);
+    for (role, role_dir) in real_role_dirs(old_active) {
+        let Ok(entries) = fs::read_dir(&role_dir) else { continue };
+        for entry in entries.flatten() {
+            let slot = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let label = format!("{role}/{name}");
+            let Ok(meta) = fs::symlink_metadata(&slot) else { continue };
+            if !is_link(&meta) {
+                continue;
+            }
+            let target = match junction::read_junction_target(&slot) {
+                Ok(Some(target)) => target,
+                Ok(None) => continue,
+                Err(e) => {
+                    out.skipped.push(format!("{label}（读取联接失败：{e}）"));
+                    continue;
+                }
+            };
+            // 只迁移指向本仓库的联接；外部联接保持原样
+            if relative_under(&target, &repo_root).is_none() {
+                continue;
+            }
+            let dest = new_active_path.join(&role).join(&name);
+            match fs::symlink_metadata(&dest) {
+                Ok(existing) => {
+                    if is_link(&existing) {
+                        let same = junction::read_junction_target(&dest)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|t| normalize_win_path(&t).eq_ignore_ascii_case(&normalize_win_path(&target)));
+                        if same {
+                            match fs::remove_dir(&slot) {
+                                Ok(()) => out.linked += 1,
+                                Err(e) => out.skipped.push(format!("{label}（新目录已有同一联接，但移除旧联接失败：{e}）")),
+                            }
+                        } else {
+                            out.skipped.push(format!("{label}（新生效目录已存在指向其它位置的联接）"));
+                        }
+                    } else {
+                        out.skipped.push(format!("{label}（新生效目录已存在同名文件或文件夹）"));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    match junction::create_junction(&dest, Path::new(&target)) {
+                        Ok(()) => match fs::remove_dir(&slot) {
+                            Ok(()) => out.linked += 1,
+                            Err(e) => out.skipped.push(format!("{label}（新目录已建立联接，但移除旧联接失败：{e}）")),
+                        },
+                        Err(e) => out.skipped.push(format!("{label}（创建新联接失败：{e}）")),
+                    }
+                }
+                Err(e) => out.skipped.push(format!("{label}（检查新生效目录失败：{e}）")),
+            }
+        }
+        cleanup_empty_dir(&role_dir);
+    }
+    out
+}
+
+#[cfg(test)]
+mod relink_tests {
+    use super::*;
+
+    #[test]
+    fn relative_under_matches_strict_child_paths() {
+        assert_eq!(relative_under(r"C:\Repo\角色\Mod", r"c:\repo").as_deref(), Some(r"角色\Mod"));
+        assert_eq!(relative_under(r"\\?\C:\Repo\x", r"C:\repo").as_deref(), Some("x"));
+        assert_eq!(relative_under(r"C:\Repo2\角色", r"C:\Repo"), None);
+        assert_eq!(relative_under(r"C:\Repo", r"C:\Repo"), None);
+        assert_eq!(relative_under(r"C:\Repo\..\evil", r"C:\Repo"), None);
+        assert_eq!(relative_under("/mnt/repo/a", "/mnt/repo").as_deref(), Some("a"));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn migrates_and_relinks_junctions() -> Result<(), Box<dyn std::error::Error>> {
+        let base = tempfile::tempdir()?;
+        let old_repo = base.path().join("repo-old");
+        let new_repo = base.path().join("repo-new");
+        let empty_repo = base.path().join("empty-repo");
+        let active_old = base.path().join("active-old");
+        let active_new = base.path().join("active-new");
+        let old_mod = old_repo.join("角色").join("ModA");
+        let new_mod = new_repo.join("角色").join("ModA");
+        fs::create_dir_all(old_mod.join("Content"))?;
+        fs::create_dir_all(new_mod.join("Content"))?;
+        fs::create_dir_all(active_old.join("角色"))?;
+        fs::create_dir_all(active_new.join("角色"))?;
+
+        let slot_old = active_old.join("角色").join("ModA");
+        junction::create_junction(&slot_old, &old_mod)?;
+
+        let old_repo_root = canonical_plain(&old_repo.to_string_lossy());
+        let new_repo_root = canonical_plain(&new_repo.to_string_lossy());
+        let old_active_root = canonical_plain(&active_old.to_string_lossy());
+        let new_active_root = canonical_plain(&active_new.to_string_lossy());
+
+        // 1) 更改生效目录：联接从旧目录迁移到新目录
+        let migrated = migrate_active_junctions(Path::new(&old_active_root), Path::new(&new_active_root), &old_repo_root);
+        assert_eq!((migrated.linked, migrated.removed, migrated.skipped.len()), (1, 0, 0), "{migrated:?}");
+        assert!(fs::symlink_metadata(&slot_old).is_err(), "旧联接应已移除");
+        let slot_new = active_new.join("角色").join("ModA");
+        let target_after_migrate = junction::read_junction_target(&slot_new)?.expect("新联接应存在");
+        assert_eq!(
+            normalize_win_path(&target_after_migrate).to_ascii_lowercase(),
+            canonical_plain(&old_mod.to_string_lossy()).to_ascii_lowercase()
+        );
+
+        // 2) 更改仓库：新目录中的联接改为指向新仓库的对应 Mod
+        let relinked = relink_active_for_repo_change(Path::new(&new_active_root), &old_repo_root, &new_repo_root);
+        assert_eq!((relinked.linked, relinked.removed, relinked.skipped.len()), (1, 0, 0), "{relinked:?}");
+        let target_after_relink = junction::read_junction_target(&slot_new)?.expect("联接应仍存在");
+        assert_eq!(
+            normalize_win_path(&target_after_relink).to_ascii_lowercase(),
+            canonical_plain(&new_mod.to_string_lossy()).to_ascii_lowercase()
+        );
+
+        // 3) 再换到一个没有对应 Mod 的仓库：旧联接被移除并记录
+        let empty_root = normalize_win_path(&empty_repo.to_string_lossy());
+        let removed_case = relink_active_for_repo_change(Path::new(&new_active_root), &new_repo_root, &empty_root);
+        assert_eq!((removed_case.linked, removed_case.removed), (0, 1), "{removed_case:?}");
+        assert_eq!(removed_case.removed_items, vec!["角色/ModA".to_string()]);
+        assert!(removed_case.skipped.is_empty(), "{removed_case:?}");
+        assert!(fs::symlink_metadata(&slot_new).is_err(), "缺失对应 Mod 时联接应已移除");
+        Ok(())
     }
 }
 
@@ -1898,10 +2246,20 @@ fn move_cross_volume_dir(src: &Path, dst: &Path, verify_pak_groups: bool) -> Res
     Ok(())
 }
 
-/// 返回异环角色重命名映射。
+/// 返回当前游戏的角色重命名映射（旧配置中只有全局的异环映射，作为异环的兜底）。
 #[tauri::command]
-pub fn pak_character_renames() -> std::collections::HashMap<String, String> {
-    crate::config::load_config().pak_character_renames
+pub fn pak_character_renames(game_id: String) -> std::collections::HashMap<String, String> {
+    let cfg = crate::config::load_config();
+    let target = if game_id.trim().is_empty() {
+        crate::config::active_game(&cfg).map(|g| g.id.clone()).unwrap_or_default()
+    } else {
+        game_id
+    };
+    if let Some(game) = cfg.games.iter().find(|g| g.id == target) {
+        if !game.pak_character_renames.is_empty() { return game.pak_character_renames.clone(); }
+        if game.id == "neverness" { return cfg.pak_character_renames.clone(); }
+    }
+    std::collections::HashMap::new()
 }
 
 fn character_cover_name(dir: &Path) -> Option<String> {
@@ -1944,10 +2302,14 @@ fn initialize_default_characters(repo: &Path, source: &Path) -> Result<(), Strin
     Ok(())
 }
 
-/// 仅首次在 Mod 仓库初始化默认角色；不覆盖用户已有目录或任何封面。
+/// 仅异环：首次在 Mod 仓库初始化默认角色；不覆盖用户已有目录或任何封面。
+/// 其他 PAK 游戏没有内置默认角色，直接跳过。
 #[tauri::command]
 pub fn pak_initialize_characters(app: tauri::AppHandle, repo: String) -> Result<(), String> {
     use tauri::Manager;
+    let cfg = crate::config::load_config();
+    let is_neverness = crate::config::active_game(&cfg).is_some_and(|g| g.id == "neverness");
+    if !is_neverness { return Ok(()); }
     let _guard = PAK_LOCK.lock().map_err(|e| e.to_string())?;
     let r = repo_only(&repo)?;
     let resources = app.path().resource_dir().map_err(|e| e.to_string())?;
@@ -2062,7 +2424,16 @@ pub fn pak_rename_character(repo: String, active: String, old_name: String, new_
     }
 
     let mut cfg = crate::config::load_config();
-    let game = cfg.games.iter_mut().find(|g| g.id == "neverness").ok_or("未配置异环")?;
+    let active_id = crate::config::active_game(&cfg).map(|g| g.id.clone()).ok_or("尚未选择游戏")?;
+    let game = cfg.games.iter_mut().find(|g| g.id == active_id).ok_or("当前游戏配置不存在")?;
+    if !crate::config::is_pak_game(game) { return Err("当前游戏不是 PAK 类型".into()); }
+    // 旧配置只有全局的异环重命名映射：迁移进异环自己的映射（只做一次）
+    if active_id == "neverness" && !cfg.pak_character_renames.is_empty() {
+        let legacy = std::mem::take(&mut cfg.pak_character_renames);
+        for (key, value) in legacy {
+            game.pak_character_renames.entry(key).or_insert(value);
+        }
+    }
     rename_keys(&mut game.mod_sections, &old_name, new_name)?;
     rename_keys(&mut game.mod_notes, &old_name, new_name)?;
     rename_keys(&mut game.market_sources, &old_name, new_name)?;
@@ -2070,10 +2441,13 @@ pub fn pak_rename_character(repo: String, active: String, old_name: String, new_
     for name in &mut game.character_order { if *name == old_name { *name = new_name.to_string(); } }
     let prefix = format!("{old_name}/");
     for key in &mut game.pinned_mods { if let Some(rest) = key.strip_prefix(&prefix) { *key = format!("{new_name}/{rest}"); } }
-    for preset in &mut cfg.pak_presets { for entry in &mut preset.entries { if entry.character == old_name { entry.character = new_name.to_string(); } } }
-    for value in cfg.pak_character_renames.values_mut() { if *value == old_name { *value = new_name.to_string(); } }
-    cfg.pak_character_renames.insert(old_name.clone(), new_name.to_string());
-    cfg.pak_character_renames.retain(|key, value| key != value);
+    for value in game.pak_character_renames.values_mut() { if *value == old_name { *value = new_name.to_string(); } }
+    game.pak_character_renames.insert(old_name.clone(), new_name.to_string());
+    game.pak_character_renames.retain(|key, value| key != value);
+    for preset in &mut cfg.pak_presets {
+        if !preset_belongs(preset, &active_id) { continue; }
+        for entry in &mut preset.entries { if entry.character == old_name { entry.character = new_name.to_string(); } }
+    }
 
     for mod_name in &active_mods {
         junction::remove_junction(&active_old.join(mod_name), &r)?;
@@ -2101,15 +2475,20 @@ pub fn pak_rename_character(repo: String, active: String, old_name: String, new_
     Ok(())
 }
 
-/// 列出与普通游戏独立保存的异环预设。
+/// 预设是否属于某个游戏；旧配置里的预设没有 game_id，归异环所有。
+fn preset_belongs(preset: &crate::config::PakPreset, game_id: &str) -> bool {
+    preset.game_id == game_id || (preset.game_id.is_empty() && game_id == "neverness")
+}
+
+/// 列出某个 PAK 游戏的预设（与普通游戏的预设分开保存）。
 #[tauri::command]
-pub fn pak_list_presets() -> Vec<crate::config::PakPreset> {
-    crate::config::load_config().pak_presets
+pub fn pak_list_presets(game_id: String) -> Vec<crate::config::PakPreset> {
+    crate::config::load_config().pak_presets.into_iter().filter(|preset| preset_belongs(preset, &game_id)).collect()
 }
 
 /// 快照 Mod 仓库及启用联接状态；遇到冲突或扫描错误时拒绝保存。
 #[tauri::command]
-pub fn pak_save_preset(repo: String, active: String, name: String) -> Result<(), String> {
+pub fn pak_save_preset(game_id: String, repo: String, active: String, name: String) -> Result<(), String> {
     let name = name.trim();
     if name.is_empty() { return Err("预设名称不能为空".into()); }
     let entries = pak_scan_blocking(repo, active)?;
@@ -2120,8 +2499,10 @@ pub fn pak_save_preset(repo: String, active: String, name: String) -> Result<(),
         segment(&entry.name)?;
     }
     let mut config = crate::config::load_config();
-    config.pak_presets.retain(|preset| preset.name != name);
+    // 同名预设只替换当前游戏的；其他游戏的同名预设不受影响
+    config.pak_presets.retain(|preset| !(preset.name == name && preset_belongs(preset, &game_id)));
     config.pak_presets.push(crate::config::PakPreset {
+        game_id: game_id.clone(),
         name: name.to_string(),
         entries: entries.into_iter().map(|entry| crate::config::PakPresetEntry { character: entry.character, name: entry.name, enabled: entry.enabled }).collect(),
         created_at: crate::preset::chrono_now(),
@@ -2129,12 +2510,12 @@ pub fn pak_save_preset(repo: String, active: String, name: String) -> Result<(),
     crate::config::save_config(&config)
 }
 
-/// 删除异环预设，不操作 Mod 文件。
+/// 删除某个 PAK 游戏的预设，不操作 Mod 文件。
 #[tauri::command]
-pub fn pak_delete_preset(name: String) -> Result<(), String> {
+pub fn pak_delete_preset(game_id: String, name: String) -> Result<(), String> {
     let mut config = crate::config::load_config();
     let before = config.pak_presets.len();
-    config.pak_presets.retain(|preset| preset.name != name);
+    config.pak_presets.retain(|preset| !(preset.name == name && preset_belongs(preset, &game_id)));
     if before == config.pak_presets.len() { return Err(format!("预设不存在：{name}")); }
     crate::config::save_config(&config)
 }
@@ -2192,9 +2573,9 @@ fn check_pak_entries(r: &Path, a: &Path, entries: &[crate::config::PakPresetEntr
 
 /// 应用前检查预设中缺失和冲突的 Mod，不修改任何文件。
 #[tauri::command]
-pub fn pak_check_preset(repo: String, active: String, name: String) -> Result<PakPresetCheck, String> {
+pub fn pak_check_preset(game_id: String, repo: String, active: String, name: String) -> Result<PakPresetCheck, String> {
     let config = crate::config::load_config();
-    let preset = config.pak_presets.iter().find(|preset| preset.name == name).ok_or("预设不存在")?;
+    let preset = config.pak_presets.iter().find(|preset| preset.name == name && preset_belongs(preset, &game_id)).ok_or("预设不存在")?;
     let _guard = PAK_LOCK.lock().map_err(|e| format!("管理锁不可用: {e}"))?;
     let (r, a) = roots(&repo, &active)?;
     check_pak_entries(&r, &a, &preset.entries)
@@ -2251,9 +2632,9 @@ fn apply_pak_entries(r: &Path, a: &Path, entries: &[crate::config::PakPresetEntr
 
 /// 应用预设中记录的 Mod；未记录的 Mod 保持原状。
 #[tauri::command]
-pub fn pak_apply_preset(repo: String, active: String, name: String, skip_conflicts: Vec<String>) -> Result<PakPresetResult, String> {
+pub fn pak_apply_preset(game_id: String, repo: String, active: String, name: String, skip_conflicts: Vec<String>) -> Result<PakPresetResult, String> {
     let config = crate::config::load_config();
-    let preset = config.pak_presets.iter().find(|preset| preset.name == name).ok_or("预设不存在")?;
+    let preset = config.pak_presets.iter().find(|preset| preset.name == name && preset_belongs(preset, &game_id)).ok_or("预设不存在")?;
     let _guard = PAK_LOCK.lock().map_err(|e| format!("管理锁不可用: {e}"))?;
     let (r, a) = roots(&repo, &active)?;
     Ok(apply_pak_entries(&r, &a, &preset.entries, &skip_conflicts))

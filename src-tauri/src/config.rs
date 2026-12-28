@@ -86,8 +86,21 @@ pub struct Game {
     pub id: String,
     /// 显示名（如 "明日方舟终末地"）
     pub name: String,
-    /// Mods 根目录
+    /// 游戏类型："xxmi"（普通 Mods 目录 + DISABLED_ 前缀启停）或 "pak"（独立 Mod 仓库 + 目录联接启停）。
+    /// 旧配置中该字段为空：仅异环（neverness）按 PAK 处理，其余按 XXMI 处理。
+    #[serde(default)]
+    pub kind: String,
+    /// Mods 根目录（PAK 游戏为「Mod 仓库」目录）
     pub mods_path: String,
+    /// PAK 游戏：Mod 生效目录（PAK 加载器实际读取的目录，已启用 Mod 的目录联接建在这里）
+    #[serde(default)]
+    pub pak_active: String,
+    /// PAK 游戏：可选的启动程序（管理器只负责启动用户选择的程序；空 = 不显示启动按钮）
+    #[serde(default)]
+    pub pak_launcher: String,
+    /// PAK 游戏：角色重命名映射（旧名 -> 新名）
+    #[serde(default)]
+    pub pak_character_renames: std::collections::HashMap<String, String>,
     /// 该游戏的预设列表
     #[serde(default)]
     pub presets: Vec<Preset>,
@@ -175,9 +188,18 @@ pub struct PakPresetEntry {
 /// 异环双目录预设。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PakPreset {
+    /// 所属游戏 id（旧数据为空 = 异环）
+    #[serde(default)]
+    pub game_id: String,
     pub name: String,
     pub entries: Vec<PakPresetEntry>,
     pub created_at: String,
+}
+
+/// 是否为 PAK 类型游戏（独立 Mod 仓库 + 目录联接启停）。
+/// 旧配置没有 kind 字段时，仅异环按 PAK 处理。
+pub fn is_pak_game(game: &Game) -> bool {
+    game.kind.eq_ignore_ascii_case("pak") || (game.kind.trim().is_empty() && game.id == "neverness")
 }
 
 /// 获取配置文件路径（AppData 下的 endfield-mod-manager 目录）
