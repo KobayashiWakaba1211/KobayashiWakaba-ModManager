@@ -3,7 +3,7 @@ use serde::Serialize;
 use std::{collections::{BTreeMap, BTreeSet}, fs, path::{Component, Path, PathBuf}};
 
 #[derive(Serialize)]
-pub struct PakEntry { pub character: String, pub name: String, pub enabled: bool, pub groups: usize, pub error: Option<String>, pub conflict: bool, pub modified: u64, pub cover: String }
+pub struct PakEntry { pub character: String, pub name: String, pub enabled: bool, pub groups: usize, pub error: Option<String>, pub warning: Option<String>, pub conflict: bool, pub modified: u64, pub cover: String }
 
 static PAK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -944,7 +944,9 @@ fn contains_any_link(dir: &Path) -> Result<bool, String> {
     Ok(false)
 }
 
-fn groups(dir: &Path) -> Result<usize, String> {
+/// 递归收集 Mod 目录下的 PAK 文件组：(所在目录, 小写文件名主干) -> 扩展名集合。
+/// 一个 Mod 必须至少包含一个 .pak / .ucas / .utoc 文件。
+fn scan_mod_files(dir: &Path) -> Result<BTreeMap<(PathBuf, String), BTreeSet<String>>, String> {
     fn visit(dir: &Path, found: &mut BTreeMap<(PathBuf, String), BTreeSet<String>>) -> Result<(), String> {
         for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
             let entry = entry.map_err(|e| e.to_string())?;
@@ -965,8 +967,38 @@ fn groups(dir: &Path) -> Result<usize, String> {
     }
     let mut found = BTreeMap::new();
     visit(dir, &mut found)?;
-    if found.is_empty() || found.values().any(|exts| exts.len() != 3) { return Err("未找到完整 PAK 三件套，或存在不完整的文件组".into()); }
-    Ok(found.len())
+    // 与加载器（Aurora）的判定保持一致：目录内只要存在 .pak / .ucas / .utoc 文件即视为 Mod，
+    // 不强制三件套齐全（传统单个 .pak、IoStore 三件套、或仅有 .ucas/.utoc 均接受）。
+    if found.is_empty() { return Err("未找到 PAK 文件（.pak / .ucas / .utoc）".into()); }
+    Ok(found)
+}
+
+fn groups(dir: &Path) -> Result<usize, String> {
+    Ok(scan_mod_files(dir)?.len())
+}
+
+/// 统计文件组并给出非阻断的完整性提示（缺组件时仍允许启用，只提醒用户）。
+fn inspect_pak_files(dir: &Path) -> Result<(usize, Option<String>), String> {
+    let found = scan_mod_files(dir)?;
+    let mut missing_pak = 0usize;
+    let mut missing_ucas = 0usize;
+    let mut missing_utoc = 0usize;
+    for exts in found.values() {
+        let has_pak = exts.contains("pak");
+        let has_ucas = exts.contains("ucas");
+        let has_utoc = exts.contains("utoc");
+        // 单个 .pak（无 ucas/utoc）视为传统完整包，不提示；只有出现配对组件时才检查是否成对。
+        if !has_pak { missing_pak += 1; }
+        if has_utoc && !has_ucas { missing_ucas += 1; }
+        if has_ucas && !has_utoc { missing_utoc += 1; }
+    }
+    // 只有 .utas/.utoc 的组（无 .pak）只提示缺 .pak；有 .pak 的组缺 ucas/utoc 才提示配对组件
+    let mut parts = Vec::new();
+    if missing_pak > 0 { parts.push(format!("{missing_pak} 个文件组缺少 .pak（仅有 .ucas/.utoc）")); }
+    if missing_ucas > 0 { parts.push(format!("{missing_ucas} 个文件组缺少同名 .ucas")); }
+    if missing_utoc > 0 { parts.push(format!("{missing_utoc} 个文件组缺少同名 .utoc")); }
+    let warning = if parts.is_empty() { None } else { Some(format!("文件组可能不完整：{}", parts.join("；"))) };
+    Ok((found.len(), warning))
 }
 
 fn safe_child(root: &Path, character: &str, name: &str) -> Result<PathBuf, String> {
@@ -1098,13 +1130,17 @@ pub fn pak_scan_blocking(repo: String, active: String) -> Result<Vec<PakEntry>, 
                     enabled: false,
                     groups: 0,
                     error: Some("仓库目录内不支持链接或重解析点".into()),
+                    warning: None,
                     conflict: false,
                     modified,
                     cover: String::new(),
                 });
                 continue;
             }
-            let (count, error) = match groups(&m.path()) { Ok(count) => (count, None), Err(error) => (0, Some(error)) };
+            let (count, error, warning) = match inspect_pak_files(&m.path()) {
+                Ok((count, warning)) => (count, None, warning),
+                Err(error) => (0, Some(error), None),
+            };
             let (enabled, conflict) = if !active_exists {
                 (false, false)
             } else {
@@ -1119,7 +1155,7 @@ pub fn pak_scan_blocking(repo: String, active: String) -> Result<Vec<PakEntry>, 
                 }
             };
             let cover = find_pak_cover(&m.path());
-            output.push(PakEntry { character: character.clone(), name: mod_name, enabled, groups: count, error, conflict, modified, cover });
+            output.push(PakEntry { character: character.clone(), name: mod_name, enabled, groups: count, error, warning, conflict, modified, cover });
         }
     }
     let mut counts = BTreeMap::new();
@@ -1461,23 +1497,23 @@ fn activate_verified_copy(source: &Path, target: &Path, repo_root: &Path, active
 }
 
 fn extract_pak_zip(source: &Path, target: &Path) -> Result<(), String> {
+    use crate::import_mod::{ARCHIVE_MAX_BYTES, ARCHIVE_MAX_FILES, PASSWORD_HINT};
     use std::io::{Read, Write};
-    const MAX_TOTAL: u64 = 8 * 1024 * 1024 * 1024;
-    const MAX_FILES: usize = 20_000;
     let file = fs::File::open(source).map_err(|e| format!("打开 ZIP 失败: {e}"))?;
     let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("读取 ZIP 失败: {e}"))?;
-    if zip.len() > MAX_FILES { return Err("ZIP 文件数量超过限制".into()); }
+    if zip.len() > ARCHIVE_MAX_FILES { return Err(format!("ZIP 文件数量超过 {ARCHIVE_MAX_FILES} 个限制")); }
     fs::create_dir(target).map_err(|e| e.to_string())?;
     let mut total = 0u64;
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i).map_err(|e| format!("读取 ZIP 条目失败: {e}"))?;
+        if entry.encrypted() { return Err(PASSWORD_HINT.into()); }
         let path = entry.enclosed_name().ok_or("ZIP 包含不安全路径")?;
         for part in path.components() {
             match part { Component::Normal(s) => { segment(s.to_str().ok_or("ZIP 文件名不是有效文本")?)?; }, _ => return Err("ZIP 包含不安全路径".into()) }
         }
         if entry.unix_mode().is_some_and(|mode| mode & 0o170000 != 0 && mode & 0o170000 != 0o100000 && mode & 0o170000 != 0o040000) { return Err("ZIP 包含链接或特殊文件".into()); }
         total = total.checked_add(entry.size()).ok_or("ZIP 解压大小超限")?;
-        if total > MAX_TOTAL { return Err("ZIP 解压大小超过 8 GiB 限制".into()); }
+        if total > ARCHIVE_MAX_BYTES { return Err("ZIP 解压大小超过 8 GiB 限制".into()); }
         let dest = target.join(path);
         if entry.is_dir() { fs::create_dir_all(&dest).map_err(|e| e.to_string())?; continue; }
         fs::create_dir_all(dest.parent().ok_or("ZIP 路径无效")?).map_err(|e| e.to_string())?;
@@ -1490,29 +1526,29 @@ fn extract_pak_zip(source: &Path, target: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// 校验解压内容：递归找到包含 PAK 文件的目录（取 PAK 最多的），要求其中的 PAK 均有完整三件套。
+/// 校验解压内容：递归找到包含 Mod 文件的目录（取 .pak/.ucas/.utoc 最多的），要求其中的 Mod 文件有效。
 /// 嵌套结构原样保留，不移动文件。
 fn validate_pak_tree(root: &Path) -> Result<(), String> {
     let mut best: Option<(usize, PathBuf)> = None;
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let mut pak_count = 0usize;
+        let mut mod_file_count = 0usize;
         let mut subdirs = Vec::new();
         for entry in fs::read_dir(&dir).map_err(|e| e.to_string())? {
             let entry = entry.map_err(|e| e.to_string())?;
             let meta = fs::symlink_metadata(entry.path()).map_err(|e| e.to_string())?;
             if is_link(&meta) { return Err(format!("压缩包内包含链接: {}", entry.path().display())); }
             if meta.is_dir() { subdirs.push(entry.path()); }
-            else if meta.is_file() && entry.path().extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("pak")).unwrap_or(false) {
-                pak_count += 1;
+            else if meta.is_file() && entry.path().extension().and_then(|e| e.to_str()).is_some_and(|e| ["pak", "ucas", "utoc"].iter().any(|x| e.eq_ignore_ascii_case(x))) {
+                mod_file_count += 1;
             }
         }
-        if pak_count > 0 && best.as_ref().map_or(true, |(count, _)| pak_count > *count) {
-            best = Some((pak_count, dir.clone()));
+        if mod_file_count > 0 && best.as_ref().map_or(true, |(count, _)| mod_file_count > *count) {
+            best = Some((mod_file_count, dir.clone()));
         }
         stack.extend(subdirs);
     }
-    let best_dir = best.map(|(_, dir)| dir).ok_or("压缩包内未找到 PAK 文件")?;
+    let best_dir = best.map(|(_, dir)| dir).ok_or("压缩包内未找到 Mod 文件（.pak / .ucas / .utoc）")?;
     groups(&best_dir)?;
     Ok(())
 }
@@ -1533,7 +1569,7 @@ pub async fn pak_import(repo: String, active: String, source: String, character:
         .map_err(|e| format!("导入任务异常: {e}"))?
 }
 
-/// 在临时目录完成解压/复制与三件套校验，再落盘到 Mod 仓库并创建目录联接启用。
+/// 在临时目录完成解压/复制与 PAK 文件组校验，再落盘到 Mod 仓库并创建目录联接启用。
 pub(crate) fn pak_import_blocking(repo: String, active: String, source: String, character: String, name: String) -> Result<(), String> {
     let (r, a) = roots(&repo, &active)?;
     junction::ensure_ntfs_volume(&a)?;
@@ -1543,8 +1579,10 @@ pub(crate) fn pak_import_blocking(repo: String, active: String, source: String, 
     if source.starts_with(&r) || source.starts_with(&a) || r.starts_with(&source) || a.starts_with(&source) { return Err("请选择管理目录之外的 Mod 文件夹或压缩包".into()); }
     let ext = source.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     let is_archive = source.is_file() && ["zip", "7z", "rar"].contains(&ext.as_str());
-    if !source.is_dir() && !is_archive { return Err("仅支持已解压的文件夹或 zip / 7z / rar 压缩包".into()); }
-    if !is_archive { groups(&source)?; }
+    // 与加载器一致：也允许直接导入单个 .pak / .ucas / .utoc 文件（连同同目录同名同组的兄弟文件）
+    let is_mod_file = source.is_file() && ["pak", "ucas", "utoc"].contains(&ext.as_str());
+    if !source.is_dir() && !is_archive && !is_mod_file { return Err("仅支持已解压的 Mod 文件夹、zip / 7z / rar 压缩包，或 .pak 文件".into()); }
+    if !is_archive && !is_mod_file { groups(&source)?; }
     {
         let _guard = PAK_LOCK.lock().map_err(|e| e.to_string())?;
         let target = safe_child(&r, &character, &name)?;
@@ -1556,8 +1594,28 @@ pub(crate) fn pak_import_blocking(repo: String, active: String, source: String, 
     let copied = staging.path().join("content");
     if is_archive {
         extract_pak_archive(&source, &copied)?;
+        crate::import_mod::clean_junk(&copied);
         validate_pak_tree(&copied)?;
-    } else { copy_tree(&source, &copied)?; }
+    } else if is_mod_file {
+        // 单个 Mod 文件：把同目录下同名的 pak/ucas/utoc 兄弟文件一起打包成一个 Mod
+        fs::create_dir(&copied).map_err(|e| e.to_string())?;
+        let parent = source.parent().ok_or("无法定位文件所在目录")?;
+        let stem = source.file_stem().and_then(|s| s.to_str()).ok_or("文件名不是有效文本")?.to_lowercase();
+        for entry in fs::read_dir(parent).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let p = entry.path();
+            let meta = fs::symlink_metadata(&p).map_err(|e| e.to_string())?;
+            if is_link(&meta) || !meta.is_file() { continue; }
+            let e_ext = p.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
+            if !["pak", "ucas", "utoc"].contains(&e_ext.as_str()) { continue; }
+            let e_stem = p.file_stem().and_then(|x| x.to_str()).unwrap_or("").to_lowercase();
+            if e_stem != stem { continue; }
+            fs::copy(&p, copied.join(entry.file_name())).map_err(|e| format!("复制失败: {e}"))?;
+        }
+    } else {
+        copy_tree(&source, &copied)?;
+        crate::import_mod::clean_junk(&copied);
+    }
     groups(&copied)?;
 
     let _guard = PAK_LOCK.lock().map_err(|e| e.to_string())?;
@@ -1999,6 +2057,32 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn single_pak_legacy_mod_imports() -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::Write;
+        let tmp = tempfile::tempdir()?;
+        let active = tmp.path().join("active"); let disabled = tmp.path().join("disabled");
+        fs::create_dir(&active)?; fs::create_dir(&disabled)?;
+        let archive = tmp.path().join("legacy.zip");
+        let mut writer = zip::ZipWriter::new(fs::File::create(&archive)?);
+        writer.start_file("Legacy_P.pak", zip::write::SimpleFileOptions::default())?;
+        writer.write_all(b"legacy-pak")?;
+        // macOS 打包附带的元数据文件不应被当成额外 PAK 文件组或留在仓库中
+        writer.start_file("__MACOSX/._Legacy_P.pak", zip::write::SimpleFileOptions::default())?;
+        writer.write_all(b"junk")?;
+        writer.start_file("__MACOSX/._Legacy_P.utoc", zip::write::SimpleFileOptions::default())?;
+        writer.write_all(b"junk")?;
+        writer.start_file(".DS_Store", zip::write::SimpleFileOptions::default())?;
+        writer.write_all(b"junk")?;
+        writer.finish()?;
+        pak_import_blocking(active.to_string_lossy().into_owned(), disabled.to_string_lossy().into_owned(), archive.to_string_lossy().into_owned(), "角色".into(), "单文件".into())?;
+        assert!(active.join("角色/单文件/Legacy_P.pak").exists());
+        assert!(!active.join("角色/单文件/__MACOSX").exists(), "系统垃圾目录应被清理");
+        assert!(!active.join("角色/单文件/.DS_Store").exists(), "系统垃圾文件应被清理");
+        let entries = pak_scan_blocking(active.to_string_lossy().into_owned(), disabled.to_string_lossy().into_owned())?;
+        assert!(entries.iter().any(|e| e.name == "单文件" && e.error.is_none() && e.groups == 1 && e.warning.is_none() && e.enabled), "entries: {}", entries.len());
+        Ok(())
+    }
+    #[test]
     fn import_toggle_and_reject_conflicts() -> Result<(), Box<dyn std::error::Error>> {
         let tmp = tempfile::tempdir()?;
         let active = tmp.path().join("active"); let disabled = tmp.path().join("disabled"); let source = tmp.path().join("source");
@@ -2064,17 +2148,60 @@ mod tests {
             let folder = root.join("角色").join("重复"); fs::create_dir_all(&folder)?;
             for ext in ["pak", "ucas", "utoc"] { fs::write(folder.join(format!("test.{ext}")), ext)?; }
         }
-        let incomplete = a.join("角色").join("不完整"); fs::create_dir_all(&incomplete)?; fs::write(incomplete.join("test.pak"), "x")?;
+        let incomplete = a.join("角色").join("无Pak"); fs::create_dir_all(&incomplete)?;
+        fs::write(incomplete.join("readme.txt"), "x")?;
+        let partial = a.join("角色").join("部分三件套"); fs::create_dir_all(&partial)?;
+        fs::write(partial.join("test.pak"), "x")?; fs::write(partial.join("test.ucas"), "x")?;
+        let legacy = a.join("角色").join("单Pak"); fs::create_dir_all(&legacy)?; fs::write(legacy.join("legacy_P.pak"), "x")?;
+        let no_pak = a.join("角色").join("仅IoStore"); fs::create_dir_all(&no_pak)?;
+        fs::write(no_pak.join("test.ucas"), "x")?; fs::write(no_pak.join("test.utoc"), "x")?;
         let entries = pak_scan_blocking(a.to_string_lossy().to_string(), b.to_string_lossy().to_string())?;
         assert_eq!(entries.iter().filter(|e| e.conflict).count(), 1);
-        assert!(entries.iter().any(|e| e.name == "不完整" && e.error.is_some()));
+        let get = |name: &str| entries.iter().find(|e| e.name == name).unwrap();
+        assert!(get("无Pak").error.is_some());
+        assert!(get("部分三件套").error.is_none() && get("部分三件套").groups == 1);
+        assert!(get("部分三件套").warning.as_deref().is_some_and(|w| w.contains(".utoc")), "缺 utoc 应给出非阻断提示");
+        assert!(get("单Pak").error.is_none() && get("单Pak").groups == 1 && get("单Pak").warning.is_none());
+        assert!(get("仅IoStore").error.is_none() && get("仅IoStore").groups == 1);
+        assert!(get("仅IoStore").warning.as_deref().is_some_and(|w| w.contains(".pak")), "缺 pak 应给出非阻断提示");
+        assert!(entries.iter().all(|e| !e.conflict || e.name == "重复"));
         Ok(())
     }
     #[test]
-    fn rejects_incomplete_and_unsafe_paths() -> Result<(), Box<dyn std::error::Error>> {
-        let tmp = tempfile::tempdir()?; fs::write(tmp.path().join("test.pak"), "data")?;
-        assert!(groups(tmp.path()).is_err());
+    fn accepts_mod_files_and_rejects_non_mod_dirs() -> Result<(), Box<dyn std::error::Error>> {
+        // 与加载器一致：只要存在 .pak / .ucas / .utoc 任一文件即可管理，不强制三件套
+        let single = tempfile::tempdir()?; fs::write(single.path().join("test.pak"), "data")?;
+        assert_eq!(groups(single.path()).unwrap(), 1, "单个 .pak 合法");
+        let partial = tempfile::tempdir()?;
+        fs::write(partial.path().join("test.pak"), "data")?; fs::write(partial.path().join("test.ucas"), "data")?;
+        assert_eq!(groups(partial.path()).unwrap(), 1, "部分 IoStore 文件组也允许管理");
+        let orphan = tempfile::tempdir()?; fs::write(orphan.path().join("test.utoc"), "data")?;
+        assert_eq!(groups(orphan.path()).unwrap(), 1, "单独的 .utoc 也允许管理");
+        let empty = tempfile::tempdir()?;
+        assert!(groups(empty.path()).is_err());
+        let no_pak = tempfile::tempdir()?; fs::write(no_pak.path().join("readme.txt"), "data")?;
+        assert!(groups(no_pak.path()).is_err(), "没有 Mod 文件的目录应报错");
         assert!(segment("../bad").is_err()); assert!(segment("C:bad").is_err());
+        Ok(())
+    }
+    #[test]
+    fn loose_pak_file_import_bundles_sibling_files() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let repo = tmp.path().join("repo"); let active = tmp.path().join("active"); let downloads = tmp.path().join("downloads");
+        fs::create_dir(&repo)?; fs::create_dir(&active)?; fs::create_dir(&downloads)?;
+        for ext in ["pak", "ucas", "utoc"] { fs::write(downloads.join(format!("skin_P.{ext}")), ext)?; }
+        fs::write(downloads.join("other.pak"), "other")?;
+        pak_import_blocking(
+            repo.to_string_lossy().into_owned(),
+            active.to_string_lossy().into_owned(),
+            downloads.join("skin_P.pak").to_string_lossy().into_owned(),
+            "角色".into(), "肤色包".into(),
+        )?;
+        let mod_dir = repo.join("角色").join("肤色包");
+        for ext in ["pak", "ucas", "utoc"] { assert!(mod_dir.join(format!("skin_P.{ext}")).exists(), "应带上同名 {ext} 兄弟文件"); }
+        assert!(!mod_dir.join("other.pak").exists(), "不应带上其它 Mod 的文件");
+        let entries = pak_scan_blocking(repo.to_string_lossy().into_owned(), active.to_string_lossy().into_owned())?;
+        assert!(entries.iter().any(|e| e.name == "肤色包" && e.error.is_none() && e.groups == 1 && e.enabled), "entries: {}", entries.len());
         Ok(())
     }
 }

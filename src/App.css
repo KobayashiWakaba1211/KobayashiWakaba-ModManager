@@ -1939,6 +1939,10 @@ body.char-dragging .char-card:hover { transform: none; }
   white-space: nowrap;
 }
 
+.pak-warning {
+  color: var(--warn);
+}
+
 .row-arrow {
   color: var(--text-faint);
   font-size: 16px;

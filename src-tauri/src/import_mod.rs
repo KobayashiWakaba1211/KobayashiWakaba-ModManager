@@ -291,8 +291,12 @@ pub(crate) fn is_archive(path: &Path) -> bool {
 }
 
 /// 带密码的压缩包统一提示：不提供解密能力，引导用户自行解压后拖文件夹
-const PASSWORD_HINT: &str =
+pub(crate) const PASSWORD_HINT: &str =
     "该压缩包带密码，本应用不支持解密。请先用解压软件把它解开，再把解压出来的文件夹拖进来导入。";
+
+/// 压缩包解压保护上限（所有格式统一）：文件数量与解压后总字节数
+pub(crate) const ARCHIVE_MAX_FILES: usize = 20_000;
+pub(crate) const ARCHIVE_MAX_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
 /// 解压 zip（用 zip crate）
 fn extract_zip(archive: &Path, dest: &Path) -> Result<(), String> {
@@ -322,10 +326,32 @@ fn extract_zip(archive: &Path, dest: &Path) -> Result<(), String> {
 }
 
 /// 解压 7z（纯 Rust 实现，sevenz-rust2）
+/// 与 ZIP 通道一致：限制文件数量与解压总大小，防止压缩炸弹写满磁盘。
 fn extract_7z(archive: &Path, dest: &Path) -> Result<(), String> {
-    sevenz_rust2::decompress_file(
-        archive.to_string_lossy().as_ref(),
-        dest.to_string_lossy().as_ref(),
+    let mut files = 0usize;
+    let mut total: u64 = 0;
+    sevenz_rust2::decompress_file_with_extract_fn(
+        archive,
+        dest,
+        |entry, reader, out| {
+            if !entry.is_directory() {
+                files += 1;
+                if files > ARCHIVE_MAX_FILES {
+                    return Err(sevenz_rust2::Error::Other(
+                        format!("压缩包文件数量超过 {ARCHIVE_MAX_FILES} 个限制").into(),
+                    ));
+                }
+                total = total
+                    .checked_add(entry.size())
+                    .ok_or_else(|| sevenz_rust2::Error::Other("压缩包解压大小超限".into()))?;
+                if total > ARCHIVE_MAX_BYTES {
+                    return Err(sevenz_rust2::Error::Other(
+                        "压缩包解压大小超过 8 GiB 限制".into(),
+                    ));
+                }
+            }
+            sevenz_rust2::default_entry_extract_fn(entry, reader, out)
+        },
     )
     .map_err(|e| match e {
         sevenz_rust2::Error::PasswordRequired => PASSWORD_HINT.to_string(),
@@ -349,6 +375,8 @@ fn extract_rar(archive: &Path, dest: &Path) -> Result<(), String> {
     let mut cursor = unrar::Archive::new(archive)
         .open_for_processing()
         .map_err(|e| format!("解析 rar 失败: {e}"))?;
+    let mut files = 0usize;
+    let mut total: u64 = 0;
     loop {
         let header = match cursor.read_header() {
             Ok(Some(h)) => h,
@@ -362,6 +390,16 @@ fn extract_rar(archive: &Path, dest: &Path) -> Result<(), String> {
                 return Err(format!("读取 rar 条目失败: {msg}"));
             }
         };
+        if !header.entry().is_directory() {
+            files += 1;
+            if files > ARCHIVE_MAX_FILES {
+                return Err(format!("压缩包文件数量超过 {ARCHIVE_MAX_FILES} 个限制"));
+            }
+            total = total.saturating_add(header.entry().unpacked_size);
+            if total > ARCHIVE_MAX_BYTES {
+                return Err("压缩包解压大小超过 8 GiB 限制".into());
+            }
+        }
         cursor = header.extract_with_base(dest).map_err(|e| {
             let msg = e.to_string();
             let lower = msg.to_lowercase();
@@ -376,7 +414,7 @@ fn extract_rar(archive: &Path, dest: &Path) -> Result<(), String> {
 }
 
 /// 清理解压结果里的系统垃圾条目（macOS / Windows 生成的辅助文件）
-fn clean_junk(dir: &Path) {
+pub(crate) fn clean_junk(dir: &Path) {
     const JUNK: &[&str] = &["__MACOSX", ".DS_Store", "Thumbs.db", "desktop.ini"];
     for name in JUNK {
         let p = dir.join(name);

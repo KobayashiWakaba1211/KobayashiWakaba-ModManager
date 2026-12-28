@@ -742,8 +742,8 @@ pub async fn market_download(
     if is_pak && !target_is_pak {
         return Err("当前游戏不是 PAK 类型，无法使用 PAK 安装流程".into());
     }
-    if is_pak && !["zip", "7z", "rar"].iter().any(|ext| std::path::Path::new(&filename).extension().is_some_and(|value| value.eq_ignore_ascii_case(ext))) {
-        return Err("PAK 市场安装支持 ZIP、7z 和 RAR 压缩包".into());
+    if is_pak && !["zip", "7z", "rar", "pak"].iter().any(|ext| std::path::Path::new(&filename).extension().is_some_and(|value| value.eq_ignore_ascii_case(ext))) {
+        return Err("PAK 市场安装支持 ZIP、7z、RAR 压缩包或 .pak 文件".into());
     }
     let filename = sanitize_filename(&filename);
     if filename.is_empty() {
