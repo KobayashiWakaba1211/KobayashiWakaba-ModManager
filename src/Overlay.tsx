@@ -436,7 +436,21 @@ export default function Overlay() {
                   }, "置顶")}>
                   📌
                 </button>
-                <div className="overlay-card-img">
+                <div
+                  className={`overlay-card-img ${mod.cover ? "has-cover" : ""}`}
+                  title={mod.cover ? "双击悬浮查看原图" : undefined}
+                  onDoubleClick={(e) => {
+                    if (!mod.cover) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    void invoke("open_mod_image", {
+                      character: mod.character,
+                      folderName: mod.folder_name,
+                      cover: mod.cover,
+                      title: mod.name,
+                    }).catch((err) => setError(`打开图片失败：${String(err)}`));
+                  }}
+                >
                   {src ? <img src={src} alt="" draggable={false} onError={(e) => { e.currentTarget.style.display = "none"; }} /> : <span className="pkg">📦</span>}
                 </div>
                 <div className="overlay-card-bottom">

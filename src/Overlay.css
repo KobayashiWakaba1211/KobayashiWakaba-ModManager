@@ -213,6 +213,8 @@ body { background: var(--ov-page-bg, #ffeef5); }
   display: grid; place-items: center;
   height: 108px; background: var(--ov-card-img-bg); overflow: hidden;
 }
+.overlay-card-img.has-cover { cursor: zoom-in; }
+.overlay-card-img.has-cover:active { cursor: zoom-in; }
 .overlay-card-img img { width: 100%; height: 100%; object-fit: cover; }
 .overlay-card-img .pkg { font-size: 34px; opacity: 0.8; }
 .overlay-card-bottom { display: flex; align-items: center; gap: 6px; padding: 8px 10px; }

@@ -1,0 +1,135 @@
+/* 图片预览悬浮窗：深色看图背景，风格与管理器/悬浮窗一致 */
+.img-preview {
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  background: #0a0a10;
+  color: #eaeaf2;
+  overflow: hidden;
+  user-select: none;
+}
+
+.img-preview-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  touch-action: none;
+}
+
+.img-preview-stage.zoomed {
+  cursor: grab;
+}
+
+.img-preview-stage.dragging {
+  cursor: grabbing;
+}
+
+.img-preview-stage img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  transform-origin: center center;
+  transition: transform 0.08s ease-out;
+  will-change: transform;
+  pointer-events: none;
+}
+
+.img-preview-stage.dragging img {
+  transition: none;
+}
+
+.img-preview-tip {
+  color: #9a9ab0;
+  font-size: 13px;
+  padding: 20px;
+  text-align: center;
+}
+
+.img-preview-hint {
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: rgba(10, 10, 16, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  color: #c9c9dc;
+  font-size: 11.5px;
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.15s;
+  backdrop-filter: blur(6px);
+}
+
+.img-preview:hover .img-preview-hint {
+  opacity: 0.92;
+}
+
+.img-preview-bar {
+  flex-shrink: 0;
+  height: 46px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 12px;
+  background: rgba(20, 20, 30, 0.94);
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  backdrop-filter: blur(8px);
+}
+
+.img-preview-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 600;
+  color: #f2f2fa;
+}
+
+.img-preview-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.img-preview-actions button {
+  min-width: 30px;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.06);
+  color: #f0f0f8;
+  font-size: 12.5px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s;
+}
+
+.img-preview-actions button:hover {
+  background: rgba(255, 143, 163, 0.18);
+  border-color: rgba(255, 143, 163, 0.5);
+}
+
+.img-preview-actions button.close:hover {
+  background: rgba(248, 113, 113, 0.25);
+  border-color: rgba(248, 113, 113, 0.6);
+  color: #ffd5d5;
+}
+
+.img-preview-pct {
+  min-width: 46px;
+  text-align: center;
+  font-size: 12px;
+  color: #b9b9d0;
+  font-variant-numeric: tabular-nums;
+}

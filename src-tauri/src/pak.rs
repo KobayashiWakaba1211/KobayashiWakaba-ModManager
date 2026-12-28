@@ -2285,6 +2285,26 @@ pub fn pak_open_folder(repo: String, character: String, name: String) -> Result<
     tauri_plugin_opener::open_path(&target, None::<&str>).map_err(|e| format!("打开 Mod 文件夹失败: {e}"))
 }
 
+/// 在悬浮预览窗中打开 PAK Mod 的预览图（双击详情缩略图查看原图）
+#[tauri::command]
+pub async fn pak_open_image(app: tauri::AppHandle, repo: String, character: String, name: String, cover: String, title: String) -> Result<(), String> {
+    validate_pak_entry(&repo, &character, &name)?;
+    let valid_name = std::path::Path::new(&cover)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == cover);
+    if !valid_name { return Err("图片文件名无效".into()); }
+    let r = repo_only(&repo)?;
+    let dir = safe_child(&r, &character, &name)?;
+    let canon_dir = fs::canonicalize(&dir).map_err(|e| format!("读取 Mod 目录失败: {e}"))?;
+    let image = dir.join(&cover);
+    let canon_img = fs::canonicalize(&image).map_err(|e| format!("图片不存在: {e}"))?;
+    if !canon_img.starts_with(&canon_dir) || !canon_img.is_file() {
+        return Err("图片路径无效".into());
+    }
+    crate::image_preview::show_preview(&app, &image.to_string_lossy(), &title)
+}
+
 /// 删除 Mod：先安全解除生效目录的 NTFS 目录联接，再将仓库目录移入系统回收站。
 #[tauri::command]
 pub fn pak_delete(repo: String, active: String, character: String, name: String) -> Result<(), String> {

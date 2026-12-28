@@ -41,14 +41,15 @@ pub const BUILTIN_CHARACTERS: &[(&str, &[&str])] = &[
         "其他", "凌阳", "功能", "千咲", "卜灵", "卡卡罗",
         "卡提希娅", "吟霖", "嘉贝莉娜", "坎特蕾拉", "夏空", "大世界",
         "奥古斯塔", "女主", "守岸人", "安可", "尤诺", "布兰特",
-        "希格莉卡", "弗洛洛", "心", "忌炎", "折枝", "散华",
+        "西格莉卡", "弗洛洛", "心", "忌炎", "折枝", "散华",
         "桃祈", "椿", "武器", "洛可可", "洛瑟菈", "清宵",
         "渊武", "滑翔翼", "灯灯", "炽霞", "爱弥斯", "珂莱塔",
         "琳奈", "男主", "白芷", "相里要", "秋水", "秧秧",
         "秧秧·玄翎", "穗穗", "绯雪", "维里奈", "莫宁", "莫特斐",
         "菲比", "赞妮", "载具", "达妮娅", "釉瑚", "鉴心",
-        "锁暝", "长离", "陆·赫斯", "露帕", "露西",
-    ]), // 65 个
+        "锁暝", "长离", "陆·赫斯", "露帕", "露西", "安娜",
+        "景燃", "莉莉", "露希尔",
+    ]), // 69 个
     ("zenless", &[
         "11号", "NPC", "UI", "丽娜", "仪玄", "伊德海莉",
         "伊芙琳", "佩洛伊斯", "凯撒", "功能", "千夏", "南宫羽",
@@ -91,30 +92,73 @@ pub fn builtin_names(game_id: &str) -> Option<&'static [&'static str]> {
         .map(|(_, names)| *names)
 }
 
-/// 在 mods_path 下按固化名单检查角色文件夹：存在则直接读取（保留），缺失则创建。
-/// 返回 (新建数, 已存在数)。路径不含 mods 或该游戏无固化名单时返回 (0, 0)。
-pub fn ensure_character_dirs(game_id: &str, mods_path: &str) -> Result<(usize, usize), String> {
+/// 内置角色补齐结果
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct BuiltinSyncResult {
+    pub created_dirs: usize,
+    pub existing_dirs: usize,
+    pub covers_written: usize,
+}
+
+/// 补齐某游戏的内置角色目录与随包缩略图：
+/// - 角色目录不存在则创建；已存在（包括用户自建）保持不动；
+/// - 角色目录中已有封面图（`_cover.*` / `preview.*` / `cover.*` 或其它图片）则跳过，不覆盖用户封面；
+/// - 没有封面时，用 `load_cover(角色名)` 读取随包缩略图并写入 `_cover.webp`。
+/// 异环（PAK）、无内置名单的游戏、路径不含 mods 时不做任何事。
+pub fn sync_builtin_characters<F>(
+    game_id: &str,
+    mods_path: &str,
+    mut load_cover: F,
+) -> Result<BuiltinSyncResult, String>
+where
+    F: FnMut(&str) -> Option<Vec<u8>>,
+{
+    let mut result = BuiltinSyncResult::default();
     if game_id == "neverness" || !crate::config::is_mods_path(mods_path) {
-        return Ok((0, 0));
+        return Ok(result);
     }
     let names = match builtin_names(game_id) {
         Some(n) => n,
-        None => return Ok((0, 0)),
+        None => return Ok(result),
     };
     let root = std::path::Path::new(mods_path);
-    let mut created = 0usize;
-    let mut existed = 0usize;
     for name in names {
         let dir = root.join(name);
         if dir.is_dir() {
-            existed += 1;
+            result.existing_dirs += 1;
         } else {
             std::fs::create_dir_all(&dir)
                 .map_err(|e| format!("创建角色目录「{name}」失败: {e}"))?;
-            created += 1;
+            result.created_dirs += 1;
+        }
+        // 用户已有封面（任意被扫描识别的图片）时不写入随包缩略图
+        if !crate::scan::find_cover(&dir).is_empty() {
+            continue;
+        }
+        let Some(bytes) = load_cover(name) else { continue };
+        let target = dir.join("_cover.webp");
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&target) {
+            Ok(mut file) => {
+                use std::io::Write;
+                if file.write_all(&bytes).is_ok() {
+                    result.covers_written += 1;
+                } else {
+                    drop(file);
+                    let _ = std::fs::remove_file(&target);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+            Err(_) => (),
         }
     }
-    Ok((created, existed))
+    Ok(result)
+}
+
+/// 在 mods_path 下按固化名单检查角色文件夹：存在则直接读取（保留），缺失则创建。
+/// 返回 (新建数, 已存在数)。路径不含 mods 或该游戏无固化名单时返回 (0, 0)。
+pub fn ensure_character_dirs(game_id: &str, mods_path: &str) -> Result<(usize, usize), String> {
+    let result = sync_builtin_characters(game_id, mods_path, |_| None)?;
+    Ok((result.created_dirs, result.existing_dirs))
 }
 
 #[cfg(test)]
@@ -128,7 +172,66 @@ mod tests {
             assert!(names.len() > 20, "{id} 角色数异常: {}", names.len());
             assert!(names.iter().all(|n| !n.is_empty()), "{id} 有空角色名");
         }
+        let wu = builtin_names("wuthering").unwrap();
+        assert_eq!(wu.len(), 69, "鸣潮内置角色应为 69 个");
+        for name in ["安娜", "景燃", "莉莉", "西格莉卡", "露希尔", "心", "锁暝"] {
+            assert!(wu.contains(&name), "鸣潮缺少角色 {name}");
+        }
+        assert!(!wu.contains(&"希格莉卡"), "希格莉卡已更正为西格莉卡");
         assert!(builtin_names("unknown_game").is_none());
+    }
+
+    #[test]
+    fn sync_fills_missing_roles_and_covers_without_touching_user_content() -> Result<(), Box<dyn std::error::Error>> {
+        let base = std::env::temp_dir().join(format!("imm_sync_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let mods = base.join("Wuthering Waves").join("Mods");
+        // 用户自建的角色目录与封面
+        std::fs::create_dir_all(mods.join("安娜"))?;
+        std::fs::write(mods.join("安娜").join("_cover.png"), b"user-cover")?;
+        std::fs::create_dir_all(mods.join("心"))?;
+        std::fs::create_dir_all(mods.join("用户自建"))?;
+
+        let names = builtin_names("wuthering").unwrap();
+        let load = |name: &str| Some(format!("cover-{name}").into_bytes());
+        let result = sync_builtin_characters("wuthering", &mods.to_string_lossy(), load)?;
+        assert_eq!(result.existing_dirs, 2, "安娜、心已存在");
+        assert_eq!(result.created_dirs, names.len() - 2);
+        assert_eq!(result.covers_written, names.len() - 1, "只有已有用户封面的安娜跳过");
+        assert_eq!(std::fs::read(mods.join("安娜").join("_cover.png"))?, b"user-cover");
+        assert!(!mods.join("安娜").join("_cover.webp").exists(), "用户已有封面时不应再写入随包封面");
+        assert_eq!(std::fs::read(mods.join("心").join("_cover.webp"))?, "cover-心".as_bytes());
+        assert!(mods.join("用户自建").is_dir(), "用户自建角色目录应保留");
+        for name in names {
+            assert!(mods.join(name).is_dir(), "缺少角色目录 {name}");
+        }
+
+        // 再次执行：幂等，不再创建目录或写封面
+        let again = sync_builtin_characters("wuthering", &mods.to_string_lossy(), load)?;
+        assert_eq!(again, BuiltinSyncResult { created_dirs: 0, existing_dirs: names.len(), covers_written: 0 });
+
+        // 自定义游戏 / 异环不动作
+        let custom = base.join("Custom").join("Mods");
+        assert_eq!(
+            sync_builtin_characters("my_custom_game", &custom.to_string_lossy(), load)?,
+            BuiltinSyncResult::default()
+        );
+        assert!(!custom.exists());
+        let never = base.join("Never").join("Mods");
+        assert_eq!(
+            sync_builtin_characters("neverness", &never.to_string_lossy(), load)?,
+            BuiltinSyncResult::default()
+        );
+        assert!(!never.exists());
+
+        // 无随包封面的游戏：只补目录，不写封面
+        let genshin = base.join("Genshin").join("Mods");
+        let rg = sync_builtin_characters("GenshinImpact", &genshin.to_string_lossy(), |_| None)?;
+        assert_eq!(rg.created_dirs, builtin_names("GenshinImpact").unwrap().len());
+        assert_eq!(rg.covers_written, 0);
+
+        let _ = std::fs::remove_dir_all(&base);
+        Ok(())
     }
 
     #[test]

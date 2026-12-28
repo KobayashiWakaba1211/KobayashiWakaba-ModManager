@@ -22,8 +22,6 @@ pub struct ModEntry {
     pub cover: String,
     /// 目录修改时间（Unix 秒），用于排序
     pub modified: u64,
-    /// 该 mod 内所有 .ini 声明的游戏资源 hash（3DMigoto hash= 行，用于冲突检测）
-    pub hashes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -105,63 +103,6 @@ fn is_valid_mod_dir(dir: &Path) -> bool {
     false
 }
 
-/// 读取 mod 目录下全部 .ini 文件，收集 **Override 段**里的 hash= 声明
-/// （[TextureOverride]/[ShaderOverride] 等段的 hash= 表示「替换该游戏资源」；
-///  [Resource] 段的 hash= 只是引用共享资源，不算替换声明，否则通用资源会大量误报）
-/// 两个启用中的 mod 声明替换同一资源 → 加载冲突（跨目录也算，用于发现装散的 mod）
-fn collect_ini_hashes(mod_dir: &Path) -> Vec<String> {
-    let mut out = std::collections::BTreeSet::new();
-    let mut stack = vec![mod_dir.to_path_buf()];
-    let mut ini_visited = 0usize;
-    while let Some(dir) = stack.pop() {
-        let entries = match std::fs::read_dir(&dir) {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-                continue;
-            }
-            let is_ini = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.eq_ignore_ascii_case("ini"))
-                .unwrap_or(false);
-            if !is_ini || ini_visited >= 64 {
-                continue; // 单 mod 最多解析 64 个 ini，防超大目录拖慢扫描
-            }
-            ini_visited += 1;
-            if let Ok(content) = std::fs::read_to_string(&path) {
-                let mut in_override = false;
-                for line in content.lines() {
-                    let line = line.trim();
-                    if line.starts_with('[') && line.ends_with(']') {
-                        // 段切换：Override 段才是「替换声明」（大小写不敏感）
-                        let sec = line[1..line.len() - 1].to_lowercase();
-                        in_override = sec.contains("override");
-                        continue;
-                    }
-                    if !in_override {
-                        continue;
-                    }
-                    if let Some(rest) = line
-                        .strip_prefix("hash")
-                        .and_then(|r| r.trim_start().strip_prefix("="))
-                    {
-                        let val = rest.trim().to_lowercase();
-                        if !val.is_empty() {
-                            out.insert(val);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    out.into_iter().collect()
-}
-
 /// 扫描整个 Mods 目录，返回按角色分组的 mod 列表
 pub fn scan_mods(mods_path: &str) -> Result<Vec<CharacterGroup>, String> {
     scan_mods_filtered(mods_path, None)
@@ -223,7 +164,6 @@ fn scan_mods_filtered(mods_path: &str, character: Option<&str>) -> Result<Vec<Ch
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
 
-                let hashes = if character.is_none() { collect_ini_hashes(&mod_dir) } else { Vec::new() };
                 mods.push(ModEntry {
                     name,
                     character: char_name.clone(),
@@ -233,7 +173,6 @@ fn scan_mods_filtered(mods_path: &str, character: Option<&str>) -> Result<Vec<Ch
                     has_cover: !cover.is_empty(),
                     cover,
                     modified,
-                    hashes,
                 });
             }
         }
@@ -279,7 +218,6 @@ mod state_scan_tests {
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].mods.iter().map(|m| (&m.name, &m.rel_path, m.enabled)).collect::<Vec<_>>(),
                    expected.mods.iter().map(|m| (&m.name, &m.rel_path, m.enabled)).collect::<Vec<_>>());
-        assert!(filtered[0].mods.iter().all(|m| m.hashes.is_empty()));
         assert!(scan_character_mod_states(&path, "Missing")?.is_empty());
         fs::remove_file(root.join("Character").join("Active").join("mod.ini"))?;
         fs::remove_dir(root.join("Character").join("Active"))?;
@@ -293,7 +231,7 @@ mod state_scan_tests {
 }
 
 /// 查找目录下的封面图文件名（_cover.png 优先——用户自定义封面，其次 _cover.*、preview.*）
-fn find_cover(dir: &Path) -> String {
+pub(crate) fn find_cover(dir: &Path) -> String {
     let names = ["_cover.png", "_cover.jpg", "_cover.webp", "preview.png", "preview.jpg", "cover.png", "cover.jpg", "cover.webp"];
     for n in names {
         if dir.join(n).is_file() {
@@ -318,3 +256,4 @@ fn find_cover(dir: &Path) -> String {
 pub fn is_valid_mod_folder(dir: &Path) -> bool {
     is_valid_mod_dir(dir)
 }
+

@@ -20,8 +20,6 @@ type ModEntry = {
   cover: string;
   /** 目录修改时间（Unix 秒） */
   modified: number;
-  /** .ini 声明的游戏资源 hash（冲突检测用） */
-  hashes: string[];
 };
 
 type CharacterGroup = {
@@ -682,9 +680,11 @@ function App() {
   async function refresh(skipOverlayNotify = false) {
     const version = ++refreshRevision.current;
     try {
-      const active = await invoke<string>("get_active_game_id");
-      const rawPath = await invoke<string>("get_mods_path");
-      const gameList = await invoke<Game[]>("list_games");
+      const [active, rawPath, gameList] = await Promise.all([
+        invoke<string>("get_active_game_id"),
+        invoke<string>("get_mods_path"),
+        invoke<Game[]>("list_games"),
+      ]);
       const activeInfo = gameList.find((g) => g.id === active) || null;
       // PAK 游戏的 mods_path 是「Mod 仓库」，不是 XXMI 结构，不能按角色/Mod 扫描
       const path = gameIsPak(activeInfo) ? "" : rawPath;
@@ -860,13 +860,17 @@ function App() {
     refreshRevision.current++;
     try {
       await invoke("set_active_game", { id });
+      // 直接就地切到新游戏并做一次刷新，避免再走一轮 refreshGames 的重复 IPC
+      activeGameRef.current = id;
+      setActiveGameId(id);
       setSelectedChar("");
       // 更新检测结果随游戏重置（每游戏独立的安装来源记录）
       setUpdateKeys([]);
       updatesCheckedRef.current = false;
       // 先清空旧游戏数据，避免刷新间隙闪现上一游戏角色（配合 CharactersView 的 key 强制重挂载）
       setGroups([]);
-      await refreshGames();
+      setPresets([]);
+      setModsPath("");
       await refresh(true);
       // 切换游戏影响悬浮窗的全部角色列表：显式主动刷新悬浮窗
       void invoke("notify_overlay_state_changed").catch(() => {});
@@ -3795,6 +3799,17 @@ function CharacterDetailView({
           <>
             <div
               className={`detail-preview ${dragOver ? "drag-over" : ""}`}
+              title={selected.cover ? "双击在悬浮图片窗查看原图" : undefined}
+              onDoubleClick={(e) => {
+                if (!selected.cover) return;
+                e.preventDefault();
+                void invoke("open_mod_image", {
+                  character: group.name,
+                  folderName: selected.folder_name,
+                  cover: selected.cover,
+                  title: selected.name,
+                }).catch((err) => setSaveMsg(`打开图片失败：${String(err)}`));
+              }}
               onDragOver={(e) => {
                 e.preventDefault();
                 setDragOver(true);
@@ -3825,7 +3840,7 @@ function CharacterDetailView({
                 </span>
               )}
               <div className="preview-overlay">
-                <span>拖入图片 或 Ctrl+V 粘贴</span>
+                <span>{selected.cover ? "拖入图片 / Ctrl+V 粘贴替换 · 双击悬浮看原图" : "拖入图片 或 Ctrl+V 粘贴"}</span>
               </div>
             </div>
 
@@ -5802,7 +5817,7 @@ function AboutView() {
   const AUTHOR_URL = "https://github.com/KobayashiWakaba1211";
   // 版本号从运行时读取（tauri.conf.json 的 version），避免手动同步遗漏；
   // 读取失败时回退到打包时的常量（tauri build 会注入 TAURI_ENV_* ？不可靠，故再留一份手写兜底）
-  const FALLBACK_VERSION = "0.5.1";
+  const FALLBACK_VERSION = "0.5.2";
   const [appVersion, setAppVersion] = useState(FALLBACK_VERSION);
 
   // 完整许可清单：悬浮预览 + 点击打开 txt
@@ -6898,7 +6913,7 @@ function NevernessCharactersView({ gameId, skinsCatalog, cardSize, active, disab
   }
   const names = [...characterFolders].sort((a, b) => a.localeCompare(b, "zh-CN"));
   const pakGroups: CharacterGroup[] = names.map((name) => {
-    const mods = entries.filter((entry) => entry.character === name).map((entry): ModEntry => ({ name: entry.name, character: name, folder_name: entry.name, enabled: entry.enabled, rel_path: `${name}/${entry.name}`, has_cover: false, cover: "", modified: 0, hashes: [] }));
+    const mods = entries.filter((entry) => entry.character === name).map((entry): ModEntry => ({ name: entry.name, character: name, folder_name: entry.name, enabled: entry.enabled, rel_path: `${name}/${entry.name}`, has_cover: false, cover: "", modified: 0 }));
     return { name, mods, cover: characterCovers[name] || "", enabled_count: mods.filter((mod) => mod.enabled).length, total_count: mods.length, pinyin: "", pinyin_initials: "" };
   });
   const officialPakSkins = findCharacterSkins(skinsCatalog, gameId, selected);
@@ -6984,7 +6999,7 @@ function NevernessCharactersView({ gameId, skinsCatalog, cardSize, active, disab
         <div className="detail-drop-hint"><span className="drop-icon">📁</span><span>点击右上角「导入 Mod」或拖入压缩包、Mod 文件夹或 .pak 文件</span></div>
       </div>
     </div>
-    <div className="detail-panel">{detailEntry ? <><div className="detail-preview">{detailEntry.cover ? <Cover key={`${selectedMod}-${pakCoverBust}`} basePath={disabled} character={detailEntry.character} cover={`${detailEntry.name}/${detailEntry.cover}`} bust={pakCoverBust} /> : <span className="preview-placeholder">选择图片 / Ctrl+V 粘贴设置预览图</span>}<div className="preview-overlay"><span>点击“选择图片”或 Ctrl+V 粘贴</span></div></div><div className="detail-title-row"><h3 className="detail-title">{detailEntry.name}</h3><label className="panel-btn">选择图片<input type="file" accept="image/png,image/jpeg,image/webp" hidden onChange={(e) => { const file = e.target.files?.[0]; if (file) void savePakCover(detailEntry, file); e.target.value = ""; }} /></label></div><div className="panel-box"><div className="panel-box-row"><div className="panel-box-head"><span className="panel-box-title">外观分区</span><span className="panel-box-hint">仅用于整理，不改变启用状态</span></div><select className="panel-select" value={pakAssignments[`${selected}/${detailEntry.name}`] || "base"} onChange={(e) => { const sectionId = e.target.value; const key = `${selected}/${detailEntry.name}`; void invoke("set_mod_section", { character: selected, modName: detailEntry.name, sectionId }).then(() => setPakAssignments((prev) => ({ ...prev, [key]: sectionId }))).catch((err) => setError(String(err))); }}><option value="base">原角色</option>{officialPakSkins.map((skin) => <option key={skin.sectionId} value={skin.sectionId}>{skin.nameZh}</option>)}{pakSections.map((section) => <option key={section.id} value={section.id}>{section.name}</option>)}</select></div></div><div className="detail-status"><span className={`status-dot ${detailEntry.enabled ? "on" : "off"}`} />{detailEntry.enabled ? "已映射" : "未映射"}</div><div className="panel-box note-box"><div className="panel-box-row"><div className="panel-box-head"><span className="panel-box-title">📝 备注</span><button className="panel-link-btn" disabled={busy || detailEntry.conflict} onClick={() => { setPakNoteDraft(pakNotes[`${selected}/${detailEntry.name}`] || ""); setEditingPakNote(true); }}>{pakNotes[`${selected}/${detailEntry.name}`] ? "编辑" : "添加"}</button></div>{editingPakNote ? <div className="note-editor"><textarea className="note-textarea" autoFocus placeholder="点击添加备注..." value={pakNoteDraft} onChange={(e) => setPakNoteDraft(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) void savePakNote(detailEntry); }} /><div className="note-editor-actions"><button className="panel-link-btn" disabled={busy} onClick={() => void savePakNote(detailEntry)}>保存</button><button className="panel-link-btn dim" disabled={busy} onClick={() => setEditingPakNote(false)}>取消</button></div></div> : <div className={`note-text ${pakNotes[`${selected}/${detailEntry.name}`] ? "" : "note-empty"}`} onClick={() => { if (!busy && !detailEntry.conflict) { setPakNoteDraft(pakNotes[`${selected}/${detailEntry.name}`] || ""); setEditingPakNote(true); } }}>{pakNotes[`${selected}/${detailEntry.name}`] || "点击添加备注..."}</div>}</div></div><div className="panel-box hk-box"><div className="panel-box-row"><div className="panel-box-head"><span className="panel-box-title">⌨ 切换按键</span><button className="panel-icon-btn" title="重新检测按键" onClick={() => setPakCoverBust(Date.now())}>🔄</button></div><div className="hk-list">{detailEntry.conflict ? <div className="hk-empty">请先处理同名冲突</div> : pakHotkeys === null ? <div className="hk-empty">检测中…</div> : pakHotkeys.length ? pakHotkeys.map((hk) => <div className="hk-row" key={`${hk.description}/${hk.key}`}><span className="hk-name">{hk.description}</span><span className="hk-right"><span className="keycap">{hk.key}</span></span></div>) : <div className="hk-empty">未检测到切换按键</div>}</div></div></div><button className="panel-btn" disabled={busy || detailEntry.conflict} onClick={() => { setError(""); void invoke("pak_open_folder", { repo: disabled, character: detailEntry.character, name: detailEntry.name }).catch((err) => setError(`打开文件夹失败：${String(err)}`)); }}>📁 打开 Mod 文件夹</button><button className="panel-btn delete" disabled={busy || detailEntry.conflict} onClick={() => { setError(""); setDeletingPak(detailEntry); }}>🗑 删除</button></> : <div className="empty-hint">选择一个 Mod 查看详情</div>}</div>
+    <div className="detail-panel">{detailEntry ? <><div className="detail-preview" title={detailEntry.cover ? "双击在悬浮图片窗查看原图" : undefined} onDoubleClick={(e) => { if (!detailEntry.cover) return; e.preventDefault(); void invoke("pak_open_image", { repo: disabled, character: detailEntry.character, name: detailEntry.name, cover: detailEntry.cover, title: detailEntry.name }).catch((err) => setError(`打开图片失败：${String(err)}`)); }}>{detailEntry.cover ? <Cover key={`${selectedMod}-${pakCoverBust}`} basePath={disabled} character={detailEntry.character} cover={`${detailEntry.name}/${detailEntry.cover}`} bust={pakCoverBust} /> : <span className="preview-placeholder">选择图片 / Ctrl+V 粘贴设置预览图</span>}<div className="preview-overlay"><span>{detailEntry.cover ? "点击“选择图片”或 Ctrl+V 粘贴替换 · 双击悬浮看原图" : "点击“选择图片”或 Ctrl+V 粘贴"}</span></div></div><div className="detail-title-row"><h3 className="detail-title">{detailEntry.name}</h3><label className="panel-btn">选择图片<input type="file" accept="image/png,image/jpeg,image/webp" hidden onChange={(e) => { const file = e.target.files?.[0]; if (file) void savePakCover(detailEntry, file); e.target.value = ""; }} /></label></div><div className="panel-box"><div className="panel-box-row"><div className="panel-box-head"><span className="panel-box-title">外观分区</span><span className="panel-box-hint">仅用于整理，不改变启用状态</span></div><select className="panel-select" value={pakAssignments[`${selected}/${detailEntry.name}`] || "base"} onChange={(e) => { const sectionId = e.target.value; const key = `${selected}/${detailEntry.name}`; void invoke("set_mod_section", { character: selected, modName: detailEntry.name, sectionId }).then(() => setPakAssignments((prev) => ({ ...prev, [key]: sectionId }))).catch((err) => setError(String(err))); }}><option value="base">原角色</option>{officialPakSkins.map((skin) => <option key={skin.sectionId} value={skin.sectionId}>{skin.nameZh}</option>)}{pakSections.map((section) => <option key={section.id} value={section.id}>{section.name}</option>)}</select></div></div><div className="detail-status"><span className={`status-dot ${detailEntry.enabled ? "on" : "off"}`} />{detailEntry.enabled ? "已映射" : "未映射"}</div><div className="panel-box note-box"><div className="panel-box-row"><div className="panel-box-head"><span className="panel-box-title">📝 备注</span><button className="panel-link-btn" disabled={busy || detailEntry.conflict} onClick={() => { setPakNoteDraft(pakNotes[`${selected}/${detailEntry.name}`] || ""); setEditingPakNote(true); }}>{pakNotes[`${selected}/${detailEntry.name}`] ? "编辑" : "添加"}</button></div>{editingPakNote ? <div className="note-editor"><textarea className="note-textarea" autoFocus placeholder="点击添加备注..." value={pakNoteDraft} onChange={(e) => setPakNoteDraft(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) void savePakNote(detailEntry); }} /><div className="note-editor-actions"><button className="panel-link-btn" disabled={busy} onClick={() => void savePakNote(detailEntry)}>保存</button><button className="panel-link-btn dim" disabled={busy} onClick={() => setEditingPakNote(false)}>取消</button></div></div> : <div className={`note-text ${pakNotes[`${selected}/${detailEntry.name}`] ? "" : "note-empty"}`} onClick={() => { if (!busy && !detailEntry.conflict) { setPakNoteDraft(pakNotes[`${selected}/${detailEntry.name}`] || ""); setEditingPakNote(true); } }}>{pakNotes[`${selected}/${detailEntry.name}`] || "点击添加备注..."}</div>}</div></div><div className="panel-box hk-box"><div className="panel-box-row"><div className="panel-box-head"><span className="panel-box-title">⌨ 切换按键</span><button className="panel-icon-btn" title="重新检测按键" onClick={() => setPakCoverBust(Date.now())}>🔄</button></div><div className="hk-list">{detailEntry.conflict ? <div className="hk-empty">请先处理同名冲突</div> : pakHotkeys === null ? <div className="hk-empty">检测中…</div> : pakHotkeys.length ? pakHotkeys.map((hk) => <div className="hk-row" key={`${hk.description}/${hk.key}`}><span className="hk-name">{hk.description}</span><span className="hk-right"><span className="keycap">{hk.key}</span></span></div>) : <div className="hk-empty">未检测到切换按键</div>}</div></div></div><button className="panel-btn" disabled={busy || detailEntry.conflict} onClick={() => { setError(""); void invoke("pak_open_folder", { repo: disabled, character: detailEntry.character, name: detailEntry.name }).catch((err) => setError(`打开文件夹失败：${String(err)}`)); }}>📁 打开 Mod 文件夹</button><button className="panel-btn delete" disabled={busy || detailEntry.conflict} onClick={() => { setError(""); setDeletingPak(detailEntry); }}>🗑 删除</button></> : <div className="empty-hint">选择一个 Mod 查看详情</div>}</div>
     {deletingPak && <div className="modal-overlay" onClick={() => { if (!busy) setDeletingPak(null); }}><div className="confirm-modal" onClick={(e) => e.stopPropagation()}><div className="confirm-icon">⚠️</div><h3 className="confirm-title">确认删除</h3><p className="confirm-text">将「{deletingPak.name}」整个文件夹移入回收站？</p><p className="confirm-text">位置：{disabled}\\{deletingPak.character}\\{deletingPak.name}</p><p className="hint">包含文件夹内所有文件。回收站不可用或空间不足时操作可能失败；不会改为永久删除。</p>{error && <p role="alert">{error}</p>}<div className="confirm-actions"><button className="confirm-primary" disabled={busy} onClick={() => void deletePak()}>{busy ? "处理中…" : "移入回收站"}</button><button className="confirm-cancel" disabled={busy} onClick={() => setDeletingPak(null)}>取消</button></div></div></div>}
     {importSource && <ImportDialog key={importSource} items={importList} characters={names} busy={busy} pakMode error={error} onCancel={() => { if (!busy) { setImportSource(""); setImportList([]); setError(""); } }} onConfirm={(list) => void importFolder(list)} />}
   </div>;

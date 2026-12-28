@@ -3,6 +3,7 @@ mod character_match;
 mod config;
 mod gallery;
 mod hotkeys;
+mod image_preview;
 mod import_mod;
 mod instance;
 mod launch;
@@ -121,9 +122,36 @@ fn get_active_game_id() -> String {
     cfg.active_game_id
 }
 
+/// 读取随包内置角色缩略图：发布版从内嵌前端资源读取；dev 调试时直接从项目 public 目录读取
+fn bundled_character_cover(app: &tauri::AppHandle, game_id: &str, character: &str) -> Option<Vec<u8>> {
+    #[cfg(debug_assertions)]
+    {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("public")
+            .join("character-covers")
+            .join(game_id)
+            .join(format!("{character}.webp"));
+        if let Ok(bytes) = std::fs::read(path) {
+            return Some(bytes);
+        }
+    }
+    app.asset_resolver()
+        .get(format!("character-covers/{game_id}/{character}.webp"))
+        .map(|asset| asset.bytes)
+}
+
+/// 补齐 XXMI 游戏的内置角色目录与随包缩略图（已存在的角色目录/用户封面不覆盖）
+fn sync_builtin_characters(app: &tauri::AppHandle, game_id: &str, mods_path: &str) -> Result<(), String> {
+    characters::sync_builtin_characters(game_id, mods_path, |name| {
+        bundled_character_cover(app, game_id, name)
+    })
+    .map(|_| ())
+}
+
 /// 设置当前激活游戏（切换后按其固化角色名单补齐 Mods 目录结构）
 #[tauri::command]
-fn set_active_game(id: String) -> Result<(), String> {
+fn set_active_game(id: String, app: tauri::AppHandle) -> Result<(), String> {
     let mut cfg = load_config();
     if !cfg.games.iter().any(|g| g.id == id) {
         // 内置游戏尚未添加：直接建立空路径记录，Mods 路径改到「系统设置 → 当前游戏」里配置
@@ -140,15 +168,15 @@ fn set_active_game(id: String) -> Result<(), String> {
         .find(|g| g.id == id)
         .map(|g| g.mods_path.clone())
         .unwrap_or_default();
-    // 路径含 mods 时，检查固化角色文件夹：缺失则创建，已存在则保留
-    characters::ensure_character_dirs(&id, &mods_path)?;
+    // 路径含 mods 时，检查固化角色文件夹与随包缩略图：缺失则补齐，已存在则保留
+    sync_builtin_characters(&app, &id, &mods_path)?;
     cfg.active_game_id = id.clone();
     save_config(&cfg)
 }
 
 /// 添加一个游戏（指定 Mods 目录，自动推断 id/name）
 #[tauri::command]
-fn add_game(mods_path: String) -> Result<Game, String> {
+fn add_game(mods_path: String, app: tauri::AppHandle) -> Result<Game, String> {
     if !config::validate_mods_path(&mods_path) {
         return Err(format!("路径不含 mods: {mods_path}"));
     }
@@ -170,8 +198,8 @@ fn add_game(mods_path: String) -> Result<Game, String> {
         }
     };
 
-    // 路径含 mods 时，按其固化角色名单补齐目录结构
-    characters::ensure_character_dirs(&id, &mods_path)?;
+    // 路径含 mods 时，按其固化角色名单补齐目录结构与随包缩略图
+    sync_builtin_characters(&app, &id, &mods_path)?;
 
     let mut cfg = load_config();
     // 已存在同 mods_path 则直接返回
@@ -339,15 +367,15 @@ fn get_mods_path() -> String {
 
 /// 设置当前激活游戏的 mods_path
 #[tauri::command]
-fn set_mods_path(path: String) -> Result<(), String> {
+fn set_mods_path(path: String, app: tauri::AppHandle) -> Result<(), String> {
     if !config::validate_mods_path(&path) {
         return Err(format!("路径不含 mods: {path}"));
     }
     let mut cfg = load_config();
     let game = config::active_game_mut(&mut cfg).ok_or("尚未添加游戏")?;
     let id = game.id.clone();
-    // 路径含 mods 时，按其固化角色名单补齐目录结构
-    characters::ensure_character_dirs(&id, &path)?;
+    // 路径含 mods 时，按其固化角色名单补齐目录结构与随包缩略图
+    sync_builtin_characters(&app, &id, &path)?;
     game.mods_path = path.clone();
     save_config(&cfg)
 }
@@ -662,12 +690,12 @@ fn unhide_builtin_game(id: String) -> Result<(), String> {
 
 /// 设置/更改某个内置游戏的 Mods 路径（未添加则添加，已添加则更新路径）
 #[tauri::command]
-fn set_game_mods_path(id: String, name: String, mods_path: String) -> Result<(), String> {
+fn set_game_mods_path(id: String, name: String, mods_path: String, app: tauri::AppHandle) -> Result<(), String> {
     if !config::validate_mods_path(&mods_path) {
         return Err(format!("路径不含 mods: {mods_path}"));
     }
-    // 路径含 mods 时，按其固化角色名单补齐目录结构
-    characters::ensure_character_dirs(&id, &mods_path)?;
+    // 路径含 mods 时，按其固化角色名单补齐目录结构与随包缩略图
+    sync_builtin_characters(&app, &id, &mods_path)?;
     let mut cfg = load_config();
     if let Some(g) = cfg.games.iter_mut().find(|g| g.id == id) {
         g.mods_path = mods_path;
@@ -1751,6 +1779,32 @@ fn open_mod_folder(character: String, folder_name: String) -> Result<(), String>
     Ok(())
 }
 
+/// 在悬浮预览窗中打开 Mod 的预览图（双击详情缩略图查看原图）
+#[tauri::command]
+async fn open_mod_image(app: tauri::AppHandle, character: String, folder_name: String, cover: String, title: String) -> Result<(), String> {
+    let cfg = load_config();
+    let path = active_game(&cfg).map(|g| g.mods_path.clone()).unwrap_or_default();
+    if path.is_empty() {
+        return Err("尚未配置 Mods 目录".into());
+    }
+    // 只接受 Mod 目录下的单个图片文件名，拒绝子路径或穿越
+    let valid_name = std::path::Path::new(&cover)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == cover);
+    if !valid_name {
+        return Err("图片文件名无效".into());
+    }
+    let mod_dir = std::path::Path::new(&path).join(&character).join(&folder_name);
+    let canon_dir = std::fs::canonicalize(&mod_dir).map_err(|e| format!("读取 Mod 目录失败: {e}"))?;
+    let image = mod_dir.join(&cover);
+    let canon_img = std::fs::canonicalize(&image).map_err(|e| format!("图片不存在: {e}"))?;
+    if !canon_img.starts_with(&canon_dir) || !canon_img.is_file() {
+        return Err("图片路径无效".into());
+    }
+    crate::image_preview::show_preview(&app, &image.to_string_lossy(), &title)
+}
+
 /// 保存 Mod 预览图（把拖拽/剪贴板的图片写入 mod 目录的 _cover.png）
 #[tauri::command]
 fn save_mod_cover(
@@ -1826,6 +1880,15 @@ pub fn run() {
             // 恢复上次关闭时的窗口物理尺寸（首次启动使用默认逻辑尺寸并居中），并按配置注册悬浮窗全局热键
             use tauri::Manager;
             let cfg = load_config();
+            // 更新/启动时自动补齐：为已配置的 XXMI 游戏补上本次打包新增的角色目录与缩略图；
+            // 用户已有的角色文件夹与自有封面保持不变。
+            for game in cfg.games.iter().filter(|g| !config::is_pak_game(g) && !g.mods_path.trim().is_empty()) {
+                if std::path::Path::new(&game.mods_path).is_dir() {
+                    if let Err(err) = sync_builtin_characters(app.handle(), &game.id, &game.mods_path) {
+                        eprintln!("补齐内置角色失败（{}）：{err}", game.id);
+                    }
+                }
+            }
             overlay::init_hotkey(app.handle().clone(), &cfg.overlay_hotkey);
             if let Some(w) = app.get_webview_window("main") {
                 if cfg.window_width >= 400 && cfg.window_height >= 300 {
@@ -1864,6 +1927,7 @@ pub fn run() {
             pak::pak_toggle,
             pak::pak_delete,
             pak::pak_open_folder,
+            pak::pak_open_image,
             pak::pak_save_cover,
             pak_guess_character,
             overlay::open_overlay,
@@ -1872,6 +1936,8 @@ pub fn run() {
             overlay::get_overlay_hotkey,
             overlay::set_overlay_hotkey,
             overlay::check_hotkey_available,
+            image_preview::get_image_preview,
+            image_preview::close_image_preview,
             list_games,
             get_active_game_id,
             set_active_game,
@@ -1908,6 +1974,7 @@ pub fn run() {
             read_cover_base64,
             save_mod_cover,
             open_mod_folder,
+            open_mod_image,
             move_mod,
             enable_mod_exclusive,
             list_sections,
