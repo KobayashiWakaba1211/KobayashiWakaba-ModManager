@@ -3634,18 +3634,43 @@ function CharacterDetailView({
   const [moving, setMoving] = useState<ModEntry | null>(null);
   const [moveTarget, setMoveTarget] = useState("");
   const [moveBusy, setMoveBusy] = useState(false);
+  const [builtinCharacterNames, setBuiltinCharacterNames] = useState<string[]>([]);
   const rowTogglePending = useRef(false);
+
+  // EFF 仓库里只有有内容的角色才有文件夹，移动目标需额外列出内置角色名
+  useEffect(() => {
+    if (!supportsEff) return;
+    let alive = true;
+    invoke<string[]>("get_builtin_characters", { gameId })
+      .then((names) => alive && setBuiltinCharacterNames(names))
+      .catch(() => alive && setBuiltinCharacterNames([]));
+    return () => { alive = false; };
+  }, [supportsEff, gameId]);
+
+  const moveTargets = moving?.loader === "eff"
+    ? Array.from(new Set([...allCharacterNames, ...builtinCharacterNames]))
+    : allCharacterNames;
 
   async function handleMoveMod() {
     if (!moving || !moveTarget) return;
     setMoveBusy(true);
     try {
-      const newRel = await invoke<string>("move_mod", {
-        fromCharacter: moving.character,
-        folderName: moving.folder_name,
-        toCharacter: moveTarget,
-      });
-      setMsg(`已移动到 ${moveTarget}（${newRel}）`);
+      if (moving.loader === "eff") {
+        await invoke("eff_move_mod", {
+          id: "endfield",
+          fromCharacter: moving.character,
+          name: moving.folder_name,
+          toCharacter: moveTarget,
+        });
+        setMsg(`已移动到 ${moveTarget}`);
+      } else {
+        const newRel = await invoke<string>("move_mod", {
+          fromCharacter: moving.character,
+          folderName: moving.folder_name,
+          toCharacter: moveTarget,
+        });
+        setMsg(`已移动到 ${moveTarget}（${newRel}）`);
+      }
       setMoving(null);
       setMoveTarget("");
       onRefresh();
@@ -4331,19 +4356,17 @@ function CharacterDetailView({
                   </div>
                   <div className="row-sub">{m.folder_name}</div>
                 </div>
-                {m.loader !== "eff" && (
-                  <button
-                    className="row-move"
-                    title="移动到其它角色"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setMoveTarget("");
-                      setMoving(m);
-                    }}
-                  >
-                    ⇄
-                  </button>
-                )}
+                <button
+                  className="row-move"
+                  title="移动到其它角色"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setMoveTarget("");
+                    setMoving(m);
+                  }}
+                >
+                  ⇄
+                </button>
                 {m.loader !== "eff" && (
                   <button
                     className="row-delete"
@@ -4779,7 +4802,7 @@ function CharacterDetailView({
               <strong>{moving.character}</strong> 移动到：
             </p>
             <div className="move-char-list">
-              {allCharacterNames
+              {moveTargets
                 .filter((n) => n !== moving.character)
                 .map((n) => (
                   <button
@@ -4792,7 +4815,9 @@ function CharacterDetailView({
                 ))}
             </div>
             <p className="confirm-warn">
-              移动后保持当前的启用/禁用状态，预设与更新检测记录会同步更新。
+              {moving.loader === "eff"
+                ? "目标角色文件夹不存在时会自动创建；已启用的 Mod 会同步重建目录联接，移动后保持启用/禁用状态，备注与置顶记录同步更新。"
+                : "移动后保持当前的启用/禁用状态，预设与更新检测记录会同步更新。"}
             </p>
             <div className="confirm-actions">
               <button

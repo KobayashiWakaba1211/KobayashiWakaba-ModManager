@@ -1922,6 +1922,35 @@ fn eff_toggle(id: String, character: String, name: String, enabled: bool) -> Res
     eff::toggle(game, &character, &name, enabled)
 }
 
+/// 把 EFF Mod 移动到另一个角色（装错角色的纠正），并同步迁移备注/置顶等元数据
+#[tauri::command]
+fn eff_move_mod(
+    id: String,
+    from_character: String,
+    name: String,
+    to_character: String,
+) -> Result<(), String> {
+    let mut cfg = load_config();
+    let game = eff_game(&cfg, &id)?;
+    eff::move_mod(game, &from_character, &name, &to_character)?;
+    let clean = clean_name(&name);
+    let old_key = format!("{from_character}/{clean}");
+    let new_key = format!("{to_character}/{clean}");
+    if let Some(game) = active_game_mut(&mut cfg) {
+        migrate_mod_metadata(game, &old_key, &new_key);
+        let _ = save_config(&cfg);
+    }
+    Ok(())
+}
+
+/// 某游戏固化内置角色名（用于 EFF 移动目标列表：仓库里还没有文件夹的角色也可作为目标）
+#[tauri::command]
+fn get_builtin_characters(game_id: String) -> Vec<String> {
+    characters::builtin_names(&game_id)
+        .map(|names| names.iter().map(|s| s.to_string()).collect())
+        .unwrap_or_default()
+}
+
 #[tauri::command]
 async fn eff_migrate(id: String) -> Result<eff::EffMigrateResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -2084,6 +2113,8 @@ pub fn run() {
             eff_ignore_setup,
             eff_enable_junctions,
             eff_toggle,
+            eff_move_mod,
+            get_builtin_characters,
             eff_migrate,
             eff_analyze_import,
             eff_import,

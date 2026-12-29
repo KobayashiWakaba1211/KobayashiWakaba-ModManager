@@ -567,6 +567,103 @@ pub fn toggle(game: &Game, character: &str, name: &str, enabled: bool) -> Result
     }
 }
 
+/// 把 EFF 仓库中的 Mod 移动到另一个角色目录（装错角色的纠正）：
+/// 目标角色目录不存在时自动创建；已启用的 Mod 会同步重建生效目录中的目录联接；
+/// 移空后的源角色文件夹会被清理（EFF 仓库只保留有内容的角色文件夹）。
+pub fn move_mod(
+    game: &Game,
+    from_character: &str,
+    name: &str,
+    to_character: &str,
+) -> Result<(), String> {
+    let repo = game.eff_repo.trim();
+    if repo.is_empty() {
+        return Err("尚未配置 EFF Mod 仓库".into());
+    }
+    validate_segment(from_character, "源角色名")?;
+    validate_segment(name, "Mod 名")?;
+    validate_segment(to_character, "目标角色名")?;
+    if from_character == to_character {
+        return Ok(());
+    }
+    let repo_root = fs::canonicalize(repo).map_err(|e| format!("无法访问 EFF Mod 仓库: {e}"))?;
+    let src_dir = repo_root.join(from_character).join(name);
+    let src_meta = fs::symlink_metadata(&src_dir).map_err(|e| format!("源 Mod 不存在: {e}"))?;
+    if !src_meta.is_dir() || is_link(&src_meta) {
+        return Err("源 Mod 不是普通目录".into());
+    }
+
+    let dst_role_dir = repo_root.join(to_character);
+    let created_role_dir = match fs::symlink_metadata(&dst_role_dir) {
+        Ok(meta) => {
+            if !meta.is_dir() || is_link(&meta) {
+                return Err(format!("目标角色目录无效: {to_character}"));
+            }
+            false
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir(&dst_role_dir).map_err(|e| format!("创建目标角色目录失败: {e}"))?;
+            true
+        }
+        Err(e) => return Err(format!("读取目标角色目录失败: {e}")),
+    };
+    let dst_dir = dst_role_dir.join(name);
+    let cleanup_new_role = |created: bool| {
+        if created {
+            let _ = fs::remove_dir(&dst_role_dir);
+        }
+    };
+    if fs::symlink_metadata(&dst_dir).is_ok() {
+        cleanup_new_role(created_role_dir);
+        return Err(format!(
+            "目标角色「{to_character}」已存在同名 Mod，请先处理同名 Mod 再移动"
+        ));
+    }
+
+    // 检查生效目录里的联接：若指向源 Mod，移动后必须重建，否则会变成失效联接
+    let slot = active_dir(game).map(|a| a.join(name));
+    let was_enabled = match &slot {
+        Some(slot) => match fs::symlink_metadata(slot) {
+            Ok(meta) if is_link(&meta) && junction_points_to(slot, &src_dir) => true,
+            Ok(_) => {
+                cleanup_new_role(created_role_dir);
+                return Err("生效目录已存在同名项，请先处理后再移动".into());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                cleanup_new_role(created_role_dir);
+                return Err(format!("读取生效目录失败: {e}"));
+            }
+        },
+        None => false,
+    };
+
+    if was_enabled {
+        let slot = slot.as_ref().expect("checked above");
+        fs::remove_dir(slot).map_err(|e| format!("移除旧目录联接失败: {e}"))?;
+    }
+    if let Err(e) = fs::rename(&src_dir, &dst_dir) {
+        if was_enabled {
+            let _ = crate::pak::junction::create_junction(slot.as_ref().unwrap(), &src_dir);
+        }
+        cleanup_new_role(created_role_dir);
+        return Err(format!("移动目录失败: {e}"));
+    }
+    if was_enabled {
+        let slot = slot.as_ref().expect("checked above");
+        if let Err(e) = crate::pak::junction::create_junction(slot, &dst_dir) {
+            // 尽量回滚，避免启用状态丢失
+            let _ = fs::rename(&dst_dir, &src_dir);
+            let _ = crate::pak::junction::create_junction(slot, &src_dir);
+            cleanup_new_role(created_role_dir);
+            return Err(format!("重建目录联接失败: {e}"));
+        }
+    }
+    // 源角色已空则清理，保持仓库里只保留有内容的角色文件夹
+    let _ = fs::remove_dir(repo_root.join(from_character));
+    Ok(())
+}
+
 /// 单选模式（EFF）：仅在同一加载器内互斥
 pub fn toggle_exclusive(game: &Game, character: &str, name: &str) -> Result<Vec<String>, String> {
     let (repo, active) = roots(game)?;
@@ -1051,7 +1148,8 @@ pub fn save_cover(game: &Game, character: &str, name: &str, base64_data: &str) -
     Ok("_cover.png".to_string())
 }
 
-pub fn open_folder(game: &Game, character: &str, name: &str) -> Result<(), String> {    let repo = game.eff_repo.trim();
+pub fn open_folder(game: &Game, character: &str, name: &str) -> Result<(), String> {
+    let repo = game.eff_repo.trim();
     if repo.is_empty() {
         return Err("尚未配置 EFF Mod 仓库".into());
     }
@@ -1303,6 +1401,81 @@ mod tests {
         assert_eq!(m.folder_name, mod_name);
         assert!(m.has_cover);
         assert_eq!(m.loader, "eff");
+        Ok(())
+    }
+
+    fn test_eff_game(repo: &Path, active: &Path) -> Game {
+        Game {
+            id: "endfield".into(),
+            name: "明日方舟终末地".into(),
+            kind: "xxmi".into(),
+            mods_path: String::new(),
+            pak_active: String::new(),
+            pak_launcher: String::new(),
+            pak_character_renames: Default::default(),
+            presets: Vec::new(),
+            sections: Vec::new(),
+            mod_sections: Default::default(),
+            mod_notes: Default::default(),
+            pinned_mods: Vec::new(),
+            character_order: Vec::new(),
+            market_sources: Default::default(),
+            gb_game_id: 0,
+            gb_category_id: 0,
+            game_path: String::new(),
+            launcher_path: String::new(),
+            giml_path: String::new(),
+            launch_mode: String::new(),
+            launch_args: String::new(),
+            eff_repo: repo.to_string_lossy().into_owned(),
+            eff_active: active.to_string_lossy().into_owned(),
+            eff_setup_ignored: false,
+        }
+    }
+
+    #[test]
+    fn move_mod_creates_target_role_and_relinks_junction() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let repo = tmp.path().join("eff-repo");
+        let active = tmp.path().join("plugin").join("mods");
+        fs::create_dir_all(&active)?;
+        let mod_name = "Si Ink Mist";
+        let src = repo.join("祀").join(mod_name);
+        write_eff_mod(&src, "girl/siyin")?;
+        let game = test_eff_game(&repo, &active);
+        toggle(&game, "祀", mod_name, true)?;
+        let slot = active.join(mod_name);
+        assert!(junction_points_to(&slot, &src));
+
+        move_mod(&game, "祀", mod_name, "米米诺")?;
+        let dst = repo.join("米米诺").join(mod_name);
+        assert!(dst.is_dir());
+        assert!(dst.join("mod.ini").is_file());
+        assert!(!repo.join("祀").exists(), "移空后的源角色文件夹应被清理");
+        assert!(junction_points_to(&slot, &dst), "启用状态与目录联接应指向新位置");
+        let groups = scan_groups(&game)?;
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].name, "米米诺");
+        assert!(groups[0].mods[0].enabled);
+        Ok(())
+    }
+
+    #[test]
+    fn move_mod_rejects_duplicate_in_target() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let repo = tmp.path().join("eff-repo");
+        let active = tmp.path().join("plugin").join("mods");
+        fs::create_dir_all(&active)?;
+        let mod_name = "Same Mod";
+        let src = repo.join("祀").join(mod_name);
+        write_eff_mod(&src, "girl/siyin")?;
+        write_eff_mod(&repo.join("米米诺").join(mod_name), "girl/mimino")?;
+        let game = test_eff_game(&repo, &active);
+        toggle(&game, "祀", mod_name, true)?;
+
+        assert!(move_mod(&game, "祀", mod_name, "米米诺").is_err());
+        assert!(src.is_dir());
+        assert!(junction_points_to(&active.join(mod_name), &src));
         Ok(())
     }
 }
