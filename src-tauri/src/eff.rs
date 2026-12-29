@@ -638,16 +638,25 @@ pub fn move_mod(
         None => false,
     };
 
+    let access_hint = |e: &std::io::Error, action: &str| {
+        if e.raw_os_error() == Some(5) {
+            format!(
+                "{action}失败：拒绝访问。请先关闭游戏以及可能打开该 Mod 文件夹的资源管理器窗口，再重试移动。"
+            )
+        } else {
+            format!("{action}失败: {e}")
+        }
+    };
     if was_enabled {
         let slot = slot.as_ref().expect("checked above");
-        fs::remove_dir(slot).map_err(|e| format!("移除旧目录联接失败: {e}"))?;
+        fs::remove_dir(slot).map_err(|e| access_hint(&e, "移除旧目录联接"))?;
     }
     if let Err(e) = fs::rename(&src_dir, &dst_dir) {
         if was_enabled {
             let _ = crate::pak::junction::create_junction(slot.as_ref().unwrap(), &src_dir);
         }
         cleanup_new_role(created_role_dir);
-        return Err(format!("移动目录失败: {e}"));
+        return Err(access_hint(&e, "移动目录"));
     }
     if was_enabled {
         let slot = slot.as_ref().expect("checked above");

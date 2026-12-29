@@ -1922,6 +1922,26 @@ fn eff_toggle(id: String, character: String, name: String, enabled: bool) -> Res
     eff::toggle(game, &character, &name, enabled)
 }
 
+/// 终末地游戏是否正在运行（运行时会占用 Mod 文件，Windows 下无法移动目录）
+fn endfield_running() -> bool {
+    #[cfg(windows)]
+    {
+        std::process::Command::new("tasklist")
+            .args(["/FI", "IMAGENAME eq Endfield.exe", "/NH"])
+            .output()
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .to_ascii_lowercase()
+                    .contains("endfield.exe")
+            })
+            .unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// 把 EFF Mod 移动到另一个角色（装错角色的纠正），并同步迁移备注/置顶等元数据
 #[tauri::command]
 fn eff_move_mod(
@@ -1930,6 +1950,9 @@ fn eff_move_mod(
     name: String,
     to_character: String,
 ) -> Result<(), String> {
+    if from_character != to_character && endfield_running() {
+        return Err("终末地游戏正在运行，占用了 Mod 文件；请先关闭游戏后再移动 Mod".into());
+    }
     let mut cfg = load_config();
     let game = eff_game(&cfg, &id)?;
     eff::move_mod(game, &from_character, &name, &to_character)?;
