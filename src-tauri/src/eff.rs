@@ -515,7 +515,8 @@ pub fn merge_into(groups: &mut Vec<crate::scan::CharacterGroup>, game: &Game) {
                 enabled: em.enabled,
                 rel_path: format!("eff:{}/{}", em.character, em.name),
                 has_cover: !preview.is_empty(),
-                cover: if preview.is_empty() { String::new() } else { format!("{}/{}", em.name, preview) },
+                // 与 XXMI 的 ModEntry.cover 语义一致：只存纯文件名，前端负责拼 folder_name/cover
+                cover: preview,
                 modified: em.modified,
                 conflict: em.conflict,
                 loader: "eff".to_string(),
@@ -1254,6 +1255,54 @@ mod tests {
         assert!(updated.contains("legacy_lua_panels=false"));
         assert!(updated.contains("detailed=false"));
         assert!(plugin.join("eff.ini.emm-backup").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn merged_eff_cover_is_bare_filename_with_custom_priority() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let repo = tmp.path().join("eff-repo");
+        let active = tmp.path().join("plugin").join("mods");
+        fs::create_dir_all(&active)?;
+        let mod_name = "Si Ink Mist";
+        let mod_dir = repo.join("祀").join(mod_name);
+        write_eff_mod(&mod_dir, "girl/siyin")?;
+        fs::write(mod_dir.join("_cover.png"), b"custom")?;
+
+        let game = Game {
+            id: "endfield".into(),
+            name: "明日方舟终末地".into(),
+            kind: "xxmi".into(),
+            mods_path: String::new(),
+            pak_active: String::new(),
+            pak_launcher: String::new(),
+            pak_character_renames: Default::default(),
+            presets: Vec::new(),
+            sections: Vec::new(),
+            mod_sections: Default::default(),
+            mod_notes: Default::default(),
+            pinned_mods: Vec::new(),
+            character_order: Vec::new(),
+            market_sources: Default::default(),
+            gb_game_id: 0,
+            gb_category_id: 0,
+            game_path: String::new(),
+            launcher_path: String::new(),
+            giml_path: String::new(),
+            launch_mode: String::new(),
+            launch_args: String::new(),
+            eff_repo: repo.to_string_lossy().into_owned(),
+            eff_active: active.to_string_lossy().into_owned(),
+            eff_setup_ignored: false,
+        };
+        let mut groups: Vec<crate::scan::CharacterGroup> = Vec::new();
+        merge_into(&mut groups, &game);
+        let group = groups.iter().find(|g| g.name == "祀").expect("group 祀");
+        let m = group.mods.iter().find(|m| m.name == mod_name).expect("mod");
+        assert_eq!(m.cover, "_cover.png");
+        assert_eq!(m.folder_name, mod_name);
+        assert!(m.has_cover);
+        assert_eq!(m.loader, "eff");
         Ok(())
     }
 }
