@@ -4001,23 +4001,28 @@ function CharacterDetailView({
     }
   }
 
-  // 把图片写入 mod 目录作为 _cover.png
+  // 把图片写入 mod 目录作为 _cover.png（XXMI）或 EFF 仓库 Mod 目录的 _cover.png
   async function applyImage(blob: Blob) {
     if (!selected || saving) return;
-    if (selectedIsEff) {
-      setSaveMsg("EFF Mod 的预览图由 Mod 自带（preview.*），不支持替换");
-      return;
-    }
     setSaving(true);
     setSaveMsg("");
     try {
       const buf = await blob.arrayBuffer();
       const b64 = arrayBufferToBase64(buf);
-      await invoke<string>("save_mod_cover", {
-        character: group.name,
-        folderName: selected.folder_name,
-        base64Data: b64,
-      });
+      if (selectedIsEff) {
+        await invoke<string>("eff_save_cover", {
+          id: "endfield",
+          character: selected.character,
+          name: selected.folder_name,
+          base64Data: b64,
+        });
+      } else {
+        await invoke<string>("save_mod_cover", {
+          character: group.name,
+          folderName: selected.folder_name,
+          base64Data: b64,
+        });
+      }
       setCoverBust(Date.now());
       setSaveMsg("预览图已更新");
       onRefresh();
@@ -4460,10 +4465,6 @@ function CharacterDetailView({
               onDrop={(e) => {
                 e.preventDefault();
                 setDragOver(false);
-                if (selectedIsEff) {
-                  setSaveMsg("EFF Mod 的预览图由 Mod 自带（preview.*），不支持替换");
-                  return;
-                }
                 const file = e.dataTransfer.files?.[0];
                 if (file && file.type.startsWith("image/")) {
                   applyImage(file);
@@ -4482,11 +4483,11 @@ function CharacterDetailView({
                 />
               ) : (
                 <span className="preview-placeholder">
-                  {saving ? "保存中…" : selectedIsEff ? "该 EFF Mod 没有自带预览图" : "拖入图片 / Ctrl+V 粘贴设置预览图"}
+                  {saving ? "保存中…" : selectedIsEff ? "拖入图片 / Ctrl+V 粘贴设置预览图（存为仓库内 _cover.png）" : "拖入图片 / Ctrl+V 粘贴设置预览图"}
                 </span>
               )}
               <div className="preview-overlay">
-                <span>{selected.cover ? (selectedIsEff ? "双击悬浮看原图" : "拖入图片 / Ctrl+V 粘贴替换 · 双击悬浮看原图") : (selectedIsEff ? "无自带预览图" : "拖入图片 或 Ctrl+V 粘贴")}</span>
+                <span>{selected.cover ? "拖入图片 / Ctrl+V 粘贴替换 · 双击悬浮看原图" : "拖入图片 或 Ctrl+V 粘贴"}</span>
               </div>
             </div>
 

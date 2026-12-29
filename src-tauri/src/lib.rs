@@ -610,7 +610,7 @@ fn base64_encode(bytes: &[u8]) -> String {
 }
 
 /// base64 解码（支持带 data:image/...;base64, 前缀）
-fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
     // 去掉 data URL 前缀
     let s = match input.find("base64,") {
         Some(idx) => &input[idx + 7..],
@@ -1958,6 +1958,14 @@ fn eff_open_folder(id: String, character: String, name: String) -> Result<(), St
     eff::open_folder(game, &character, &name)
 }
 
+/// 保存 EFF Mod 的自定义缩略图（写入仓库 Mod 目录的 _cover.png）
+#[tauri::command]
+fn eff_save_cover(id: String, character: String, name: String, base64_data: String) -> Result<String, String> {
+    let cfg = load_config();
+    let game = eff_game(&cfg, &id)?;
+    eff::save_cover(game, &character, &name, &base64_data)
+}
+
 #[tauri::command]
 async fn eff_open_image(
     app: tauri::AppHandle,
@@ -2080,6 +2088,7 @@ pub fn run() {
             eff_analyze_import,
             eff_import,
             eff_open_folder,
+            eff_save_cover,
             eff_open_image,
             eff::eff_open_notes,
             overlay::open_overlay,

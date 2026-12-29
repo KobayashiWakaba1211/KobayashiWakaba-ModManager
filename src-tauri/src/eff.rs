@@ -414,7 +414,8 @@ fn roots(game: &Game) -> Result<(PathBuf, PathBuf), String> {
 // ===== 扫描与合并 =====
 
 fn find_preview(dir: &Path) -> String {
-    ["preview.jpg", "preview.png", "preview.jpeg", "preview.webp"]
+    // 用户自定义封面优先（与 XXMI 的 find_cover 一致），其次 Mod 自带 preview
+    ["_cover.png", "_cover.jpg", "_cover.webp", "preview.jpg", "preview.png", "preview.jpeg", "preview.webp"]
         .iter()
         .find(|n| dir.join(n).is_file())
         .map(|n| n.to_string())
@@ -1028,8 +1029,28 @@ pub async fn eff_open_notes(app: tauri::AppHandle) -> Result<(), String> {
     receiver.recv().map_err(|e| format!("获取窗口结果失败: {e}"))?
 }
 
-pub fn open_folder(game: &Game, character: &str, name: &str) -> Result<(), String> {
+/// 保存 EFF Mod 的自定义缩略图：把图片字节写入仓库 Mod 目录的 `_cover.png`（与 XXMI 同体验）
+pub fn save_cover(game: &Game, character: &str, name: &str, base64_data: &str) -> Result<String, String> {
     let repo = game.eff_repo.trim();
+    if repo.is_empty() {
+        return Err("尚未配置 EFF Mod 仓库".into());
+    }
+    validate_segment(character, "角色名")?;
+    validate_segment(name, "Mod 名")?;
+    let dir = fs::canonicalize(Path::new(repo).join(character).join(name))
+        .map_err(|e| format!("Mod 目录不存在: {e}"))?;
+    let bytes = crate::base64_decode(base64_data)?;
+    if bytes.is_empty() {
+        return Err("图片数据为空".into());
+    }
+    if bytes.len() > 16 * 1024 * 1024 {
+        return Err("图片过大（超过 16 MiB），请压缩后再试".into());
+    }
+    fs::write(dir.join("_cover.png"), bytes).map_err(|e| format!("保存封面失败: {e}"))?;
+    Ok("_cover.png".to_string())
+}
+
+pub fn open_folder(game: &Game, character: &str, name: &str) -> Result<(), String> {    let repo = game.eff_repo.trim();
     if repo.is_empty() {
         return Err("尚未配置 EFF Mod 仓库".into());
     }
