@@ -27,6 +27,10 @@ pub struct ImportCandidate {
     pub character: String,
     /// 文件大小（字节）
     pub size: u64,
+    /// 内容特征疑似 EFF Mod（而不是 XXMI Mod）
+    pub looks_eff: bool,
+    /// 从内容识别出的 EFF 角色（未识别为空）
+    pub eff_character: String,
 }
 
 /// 分析待导入的压缩包：提取名称、自动匹配角色
@@ -74,11 +78,14 @@ pub fn analyze_imports(mods_path: &str, paths: &[String], game_id: &str) -> Vec<
                     subs.sort_by_key(|e| e.file_name());
                     for e in subs {
                         let sub = e.path();
+                        let (looks_eff, _, eff_character) = crate::eff::inspect_path_for_eff(&sub);
                         out.push(ImportCandidate {
                             path: sub.to_string_lossy().to_string(),
                             name: e.file_name().to_string_lossy().to_string(),
                             character: dir_name.clone(),
                             size: dir_size(&sub),
+                            looks_eff,
+                            eff_character,
                         });
                     }
                 }
@@ -87,11 +94,15 @@ pub fn analyze_imports(mods_path: &str, paths: &[String], game_id: &str) -> Vec<
 
             // 1b. 普通 mod 文件夹 → 按文件夹名匹配角色
             let matched = crate::character_match::guess(game_id, &chars, &dir_name);
+            let (looks_eff, _, eff_character) = crate::eff::inspect_path_for_eff(path);
+            let matched = if matched.is_empty() { eff_character.clone() } else { matched };
             out.push(ImportCandidate {
                 path: p.clone(),
                 name: dir_name,
                 character: matched,
                 size: dir_size(path),
+                looks_eff,
+                eff_character,
             });
             continue;
         }
@@ -114,6 +125,8 @@ pub fn analyze_imports(mods_path: &str, paths: &[String], game_id: &str) -> Vec<
         let char_dir_hint = archive_top_dir(path, &ext).unwrap_or_default();
         let haystack = format!("{stem} {char_dir_hint}");
         let matched = crate::character_match::guess(game_id, &chars, &haystack);
+        let (looks_eff, _, eff_character) = crate::eff::inspect_path_for_eff(path);
+        let matched = if matched.is_empty() { eff_character.clone() } else { matched };
 
         let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         out.push(ImportCandidate {
@@ -121,6 +134,8 @@ pub fn analyze_imports(mods_path: &str, paths: &[String], game_id: &str) -> Vec<
             name: stem,
             character: matched,
             size,
+            looks_eff,
+            eff_character,
         });
     }
     out

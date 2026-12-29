@@ -143,6 +143,15 @@ pub struct Game {
     /// 附加启动参数（拼到命令末尾）
     #[serde(default)]
     pub launch_args: String,
+    /// EFF（终末地第二加载器）：Mod 仓库路径（空 = 未配置/已跳过）
+    #[serde(default)]
+    pub eff_repo: String,
+    /// EFF 生效目录（游戏 plugin\\mods；空 = 自动推断）
+    #[serde(default)]
+    pub eff_active: String,
+    /// EFF 首次引导弹窗中选择「暂不设置」后置 true（不再自动弹窗）
+    #[serde(default)]
+    pub eff_setup_ignored: bool,
 }
 
 /// 市场安装来源记录（复刻 IMM 的 update tracking）

@@ -22,6 +22,22 @@ pub struct ModEntry {
     pub cover: String,
     /// 目录修改时间（Unix 秒），用于排序
     pub modified: u64,
+    /// 生效目录槽位存在同名冲突项
+    #[serde(default)]
+    pub conflict: bool,
+    /// 所属加载器："xxmi"（默认）或 "eff"
+    #[serde(default = "default_loader")]
+    pub loader: String,
+    /// 封面基础路径（EFF 仓库等外部来源；为空表示当前游戏 Mods 路径）
+    #[serde(default)]
+    pub base_path: Option<String>,
+    /// 内容特征疑似错放在此加载器（例如 XXMI 目录里的 EFF Mod 标记 "eff"）
+    #[serde(default)]
+    pub suspect: Option<String>,
+}
+
+fn default_loader() -> String {
+    "xxmi".to_string()
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -41,7 +57,7 @@ pub struct CharacterGroup {
 }
 
 /// 生成拼音全拼与首字母（非汉字字符原样保留小写）
-fn make_pinyin(s: &str) -> (String, String) {
+pub(crate) fn make_pinyin(s: &str) -> (String, String) {
     use pinyin::ToPinyin;
     let mut full = String::new();
     let mut initials = String::new();
@@ -164,6 +180,11 @@ fn scan_mods_filtered(mods_path: &str, character: Option<&str>) -> Result<Vec<Ch
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
 
+                let suspect = if crate::eff::looks_like_eff_dir(&mod_dir) {
+                    Some("eff".to_string())
+                } else {
+                    None
+                };
                 mods.push(ModEntry {
                     name,
                     character: char_name.clone(),
@@ -173,6 +194,10 @@ fn scan_mods_filtered(mods_path: &str, character: Option<&str>) -> Result<Vec<Ch
                     has_cover: !cover.is_empty(),
                     cover,
                     modified,
+                    conflict: false,
+                    loader: "xxmi".to_string(),
+                    base_path: None,
+                    suspect,
                 });
             }
         }

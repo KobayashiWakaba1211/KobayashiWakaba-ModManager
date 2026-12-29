@@ -20,6 +20,14 @@ type ModEntry = {
   cover: string;
   /** 目录修改时间（Unix 秒） */
   modified: number;
+  /** 生效目录存在同名冲突项（EFF） */
+  conflict?: boolean;
+  /** 所属加载器："xxmi"（缺省）或 "eff" */
+  loader?: "xxmi" | "eff";
+  /** 封面基础路径（EFF 仓库；为空表示当前游戏 Mods 路径） */
+  base_path?: string | null;
+  /** 内容特征疑似错放在此加载器（如 XXMI 目录里的 EFF Mod 标记 "eff"） */
+  suspect?: string | null;
 };
 
 type CharacterGroup = {
@@ -70,6 +78,10 @@ type ImportCandidate = {
   name: string;
   character: string;
   size: number;
+  /** 内容特征疑似 EFF Mod */
+  looks_eff?: boolean;
+  /** 从内容识别出的 EFF 角色 */
+  eff_character?: string;
 };
 
 /** 整合包里的单个条目（mod 目录或角色目录下的散文件） */
@@ -154,6 +166,31 @@ type Game = {
   launch_mode?: string;
   /** 附加启动参数 */
   launch_args?: string;
+  /** EFF（终末地第二加载器）：Mod 仓库路径 */
+  eff_repo?: string;
+  /** EFF 生效目录（plugin\mods；空 = 自动推断） */
+  eff_active?: string;
+  /** EFF 首次引导已选择暂不设置 */
+  eff_setup_ignored?: boolean;
+};
+
+type EffState = {
+  supported: boolean;
+  configured: boolean;
+  repo: string;
+  active: string;
+  active_auto: boolean;
+  junction_enabled: boolean;
+  eff_ini: string;
+  setup_ignored: boolean;
+  unmanaged: string[];
+};
+
+type EffImportAnalysis = {
+  name: string;
+  character: string;
+  looks_eff: boolean;
+  looks_xxmi: boolean;
 };
 
 type LaunchConfig = {
@@ -242,6 +279,17 @@ function App() {
   const [error, setError] = useState("");
   const [msg, setMsg] = useState("");
   const [busy, setBusy] = useState(false);
+  // ===== EFF（终末地第二加载器）=====
+  const [effState, setEffState] = useState<EffState | null>(null);
+  const [effSetupOpen, setEffSetupOpen] = useState(false);
+  const effSetupChecked = useRef(false);
+  const [effImport, setEffImport] = useState<{
+    path: string;
+    name: string;
+    character: string;
+    looks_eff: boolean;
+    looks_xxmi: boolean;
+  } | null>(null);
   // 角色卡片宽度（系统设置滑块，120~260px，持久化到 config.json）
   const [cardSize, setCardSize] = useState(() => {
     const v = Number(localStorage.getItem("qaqm.cardSize"));
@@ -709,6 +757,14 @@ function App() {
       setPresets(ps);
       setSingleMode(single);
       localStorage.setItem("qaqm.singleMode", single ? "1" : "0");
+      if (active === "endfield") {
+        try {
+          const st = await invoke<EffState>("eff_get_state", { id: "endfield" });
+          setEffState(st);
+        } catch {
+          /* 忽略 EFF 状态读取失败 */
+        }
+      }
       if (!skipOverlayNotify) {
         void invoke("notify_overlay_state_changed").catch((e) => console.warn("通知悬浮窗失败", e));
       }
@@ -722,11 +778,32 @@ function App() {
       try {
         await refreshGames();
         await refresh();
+        // 所有版本首次打开：若尚未配置 EFF 仓库且未选择「暂不设置」，弹窗提示（仅提示一次，直到用户选择）
+        if (!effSetupChecked.current) {
+          effSetupChecked.current = true;
+          try {
+            const st = await invoke<EffState>("eff_get_state", { id: "endfield" });
+            setEffState(st);
+            if (st.supported && !st.configured && !st.setup_ignored) setEffSetupOpen(true);
+          } catch {
+            /* 尚未有终末地记录时忽略 */
+          }
+        }
       } catch (e) {
         setError(String(e));
       }
     })();
   }, []);
+
+  // 切到终末地时刷新 EFF 状态；已配置仓库且从未看过 EFF 须知的老用户，补弹一次须知
+  useEffect(() => {
+    if (activeGameId !== "endfield") return;
+    void (async () => {
+      const st = await refreshEffState();
+      if (st?.configured) openEffNotesOnce();
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeGameId]);
 
   useEffect(() => {
     let cancelled = false;
@@ -985,26 +1062,246 @@ function App() {
     }
   }
 
+  // ===== EFF（终末地第二加载器）操作 =====
+  async function refreshEffState() {
+    try {
+      const st = await invoke<EffState>("eff_get_state", { id: "endfield" });
+      setEffState(st);
+      return st;
+    } catch {
+      return null;
+    }
+  }
+
+  /** 主动展示 EFF 须知悬浮窗：终身一次（弹出即写标记，之后靠顶栏按钮手动查看）。
+   *  用户在须知窗口勾选「不再自动提示」后（emm.eff.notes_dismiss_auto），永远不再自动弹出。 */
+  function openEffNotesOnce() {
+    let shown = false;
+    try {
+      if (localStorage.getItem("emm.eff.notes_dismiss_auto") === "1") return;
+      shown = localStorage.getItem("emm.eff.notes_shown") === "1";
+      if (!shown) localStorage.setItem("emm.eff.notes_shown", "1");
+    } catch {
+      /* localStorage 不可用时按未展示处理，弹窗本身不依赖标记 */
+    }
+    if (shown) return;
+    void invoke("eff_open_notes").catch((e) => setError(`打开 EFF 须知失败：${String(e)}`));
+  }
+
+  /** 首次引导：用户选择暂不设置 EFF 仓库（之后不再自动弹窗） */
+  async function handleEffIgnoreSetup() {
+    try {
+      const st = await invoke<EffState>("eff_ignore_setup", { id: "endfield" });
+      setEffState(st);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setEffSetupOpen(false);
+    }
+  }
+
+  /** 迁移生效目录里的实体 EFF Mod 到仓库并原位换成目录联接 */
+  async function handleEffMigrate(alreadyConfirmed = false): Promise<void> {
+    // 总是重新读取最新 EFF 状态：调用方的 effState 可能是旧渲染闭包（例如刚设置完仓库）
+    const st = await refreshEffState();
+    if (!st || !st.configured) {
+      setError("请先设置 EFF Mod 仓库");
+      return;
+    }
+    if (!alreadyConfirmed) {
+      const names = st.unmanaged.length ? `\n${st.unmanaged.join("\n")}` : "";
+      const ok = await confirm(
+        `将把生效目录中仍是实体文件夹的 EFF Mod 迁移到仓库：「${st.repo}」，并在原位置换成指向仓库的目录联接。${names}\n\n建议先自行备份这些 Mod 文件夹；管理器只移动 Mod 文件夹本身，不会删除它们。迁移后可在游戏内按 F10（或重启）生效。是否继续？`,
+        { title: "迁移 EFF Mod", kind: "warning", okLabel: "迁移", cancelLabel: "取消" },
+      );
+      if (!ok) return;
+    }
+    try {
+      setBusy(true);
+      const result = await invoke<{ moved: string[]; skipped: string[] }>("eff_migrate", { id: "endfield" });
+      const lines: string[] = [];
+      lines.push(result.moved.length ? `已迁移 ${result.moved.length} 个 EFF Mod：\n${result.moved.join("\n")}` : "没有可迁移的 EFF Mod");
+      if (result.skipped.length) lines.push(`跳过或失败：\n${result.skipped.join("\n")}`);
+      if (result.skipped.length) setError(lines.join("\n\n"));
+      else setMsg(lines.join("\n\n"));
+      await refreshEffState();
+      await refresh(true);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /** 选择/更改 EFF Mod 仓库；完成后依次引导开启目录联接与迁移实体 Mod */
+  async function handleEffChooseRepo(fromSetupModal = false) {
+    try {
+      const picked = await open({ directory: true, multiple: false });
+      if (typeof picked !== "string") return;
+      let st = await invoke<EffState>("eff_set_repo", { id: "endfield", repo: picked });
+      setEffState(st);
+      setMsg("EFF Mod 仓库已设置");
+      if (!st.junction_enabled) {
+        const enable = await confirm(
+          `EFF 需要开启目录联接功能才会识别管理器创建的联接。\n\n是否允许管理器把以下文件中的 allow_mod_junctions 设为 true？\n${st.eff_ini || "plugin\\eff.ini"}\n\n修改前会备份为 eff.ini.emm-backup；此选项为 EFF 官方提供给外部 Mod 管理器的功能。`,
+          { title: "开启 EFF 目录联接", kind: "info", okLabel: "允许并开启", cancelLabel: "暂不开启" },
+        );
+        if (enable) {
+          try {
+            st = await invoke<EffState>("eff_enable_junctions", { id: "endfield" });
+            setEffState(st);
+            setMsg("已开启 EFF 目录联接（游戏内按 F10 或重启后生效）");
+          } catch (e) {
+            setError(`写入 eff.ini 失败：${String(e)}`);
+          }
+        }
+      }
+      if (st.unmanaged.length > 0) {
+        const goSettings = await confirm(
+          `生效目录中发现 ${st.unmanaged.length} 个仍是实体文件夹的 EFF Mod：\n${st.unmanaged.join("\n")}\n\n建议先自行备份这些 Mod 文件夹（管理器只移动 Mod 文件夹本身，不会删除它们）。\n\n前往「系统设置 → EFF 模组」自动迁移到仓库并在原位置换成目录联接；也可以手动把 Mod 文件夹移动到仓库对应角色目录，之后在角色一览中逐个启用（启用时自动建立联接）。`,
+          { title: "迁移现有 EFF Mod", kind: "warning", okLabel: "前往系统设置", cancelLabel: "稍后" },
+        );
+        if (goSettings) {
+          setNav("settings");
+          setMsg("在「EFF 模组」区块点击「迁移并换成联接」即可自动迁移");
+        }
+      }
+      await refresh(true);
+      await refreshEffState();
+      // 时机 1：首次配置 EFF 仓库成功后，主动展示一次 EFF 须知
+      openEffNotesOnce();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      if (fromSetupModal) setEffSetupOpen(false);
+    }
+  }
+
+  /** 用户确认后写入 eff.ini 开启目录联接 */
+  async function handleEffEnableJunctions() {
+    const ini = effState?.eff_ini || "plugin\\eff.ini";
+    const ok = await confirm(
+      `是否允许管理器把以下文件中的 allow_mod_junctions 设为 true？\n${ini}\n\n修改前会备份为 eff.ini.emm-backup。修改后在游戏内按 F10 或重启游戏生效。`,
+      { title: "开启 EFF 目录联接", kind: "info", okLabel: "允许并开启", cancelLabel: "取消" },
+    );
+    if (!ok) return;
+    try {
+      const st = await invoke<EffState>("eff_enable_junctions", { id: "endfield" });
+      setEffState(st);
+      setMsg("已开启 EFF 目录联接（游戏内按 F10 或重启后生效）");
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  /** 手动指定 EFF 生效目录（自动推断不到时使用） */
+  async function handleEffChooseActive() {
+    try {
+      const picked = await open({ directory: true, multiple: false });
+      if (typeof picked !== "string") return;
+      const st = await invoke<EffState>("eff_set_active", { id: "endfield", active: picked });
+      setEffState(st);
+      setMsg("EFF 生效目录已更新");
+      await refresh(true);
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  /** 选择 EFF Mod 来源（压缩包或文件夹）并分析：角色识别 + 加载器错配检测 */
+  async function handleEffImportPick(mode: "archive" | "folder", defaultCharacter = "") {
+    setError("");
+    try {
+      const picked = mode === "folder"
+        ? await open({ directory: true, multiple: false })
+        : await open({ multiple: false, filters: [{ name: "EFF Mod 压缩包", extensions: ["zip", "7z", "rar"] }] });
+      if (typeof picked !== "string") return;
+      const info = await invoke<EffImportAnalysis>("eff_analyze_import", { path: picked });
+      setEffImport({
+        path: picked,
+        name: info.name,
+        character: info.character || defaultCharacter || "",
+        looks_eff: info.looks_eff,
+        looks_xxmi: info.looks_xxmi,
+      });
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  async function handleEffImportConfirm() {
+    if (!effImport) return;
+    if (!effImport.character.trim()) {
+      setError("请选择该 EFF Mod 所属角色");
+      return;
+    }
+    try {
+      setBusy(true);
+      const res = await invoke<{ character: string; name: string }>("eff_import", {
+        id: "endfield",
+        path: effImport.path,
+        character: effImport.character,
+        name: effImport.name,
+      });
+      setEffImport(null);
+      setMsg(`EFF Mod 已导入并启用：${res.character}/${res.name}`);
+      await refresh(true);
+      await refreshEffState();
+      setSelectedChar(res.character);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /** 启用 Mod 前的跨加载器冲突提醒（只提醒，不阻止用户继续） */
+  async function confirmCrossLoader(m: ModEntry, nextEnabled: boolean): Promise<boolean> {
+    if (!nextEnabled || activeGameId !== "endfield") return true;
+    const loader = m.loader || "xxmi";
+    const otherLoader = loader === "eff" ? "xxmi" : "eff";
+    const group = groups.find((g) => g.name === m.character);
+    const others = (group?.mods || []).filter(
+      (x) => (x.loader || "xxmi") === otherLoader && x.enabled,
+    );
+    if (others.length === 0) return true;
+    const otherLabel = otherLoader === "eff" ? "EFF" : "XXMI";
+    return confirm(
+      `角色「${m.character}」已启用 ${otherLabel} 的 Mod：\n${others.map((x) => x.name).join("、")}\n\n同一角色同时启用 XXMI 与 EFF 的 Mod 可能导致游戏崩溃。\n是否仍然启用「${m.name}」？`,
+      { title: "加载器冲突提醒", kind: "warning", okLabel: "仍然启用", cancelLabel: "取消" },
+    );
+  }
+
   async function handleToggle(m: ModEntry) {
     if (modTogglePending.current) return;
     modTogglePending.current = true;
     const gameAtStart = activeGameRef.current;
     const nextEnabled = !m.enabled;
+    const loader = m.loader || "xxmi";
     setError("");
     try {
+      const allowed = await confirmCrossLoader(m, nextEnabled);
+      if (!allowed) return;
       await invoke("toggle_mod", {
         character: m.character,
         modName: m.name,
         enabled: nextEnabled,
+        loader,
       });
       if (activeGameRef.current !== gameAtStart) return;
       // 丢弃切换前开始的扫描，避免旧结果覆盖刚刚确认的磁盘状态。
       refreshRevision.current++;
       setGroups((current) => current.map((group) => {
         if (group.name !== m.character) return group;
-        const mods = group.mods.map((entry) => entry.folder_name === m.folder_name
-          ? { ...entry, enabled: nextEnabled, folder_name: nextEnabled ? entry.name : `DISABLED_${entry.name}` }
-          : entry);
+        const mods = group.mods.map((entry) => {
+          const same = loader === "eff"
+            ? entry.loader === "eff" && entry.folder_name === m.folder_name
+            : (entry.loader || "xxmi") !== "eff" && entry.folder_name === m.folder_name;
+          if (!same) return entry;
+          return loader === "eff"
+            ? { ...entry, enabled: nextEnabled }
+            : { ...entry, enabled: nextEnabled, folder_name: nextEnabled ? entry.name : `DISABLED_${entry.name}` };
+        });
         return { ...group, mods, enabled_count: mods.filter((entry) => entry.enabled).length };
       }));
       void invoke("notify_overlay_state_changed").catch((e) => console.warn("通知悬浮窗失败", e));
@@ -1020,11 +1317,15 @@ function App() {
     if (modTogglePending.current) return;
     modTogglePending.current = true;
     const gameAtStart = activeGameRef.current;
+    const loader = m.loader || "xxmi";
     setError("");
     try {
+      const allowed = await confirmCrossLoader(m, true);
+      if (!allowed) return;
       const disabled = await invoke<string[]>("enable_mod_exclusive", {
         character: m.character,
         modName: m.name,
+        loader,
       });
       if (activeGameRef.current !== gameAtStart) return;
       refreshRevision.current++;
@@ -1032,11 +1333,12 @@ function App() {
       setGroups((current) => current.map((group) => {
         if (group.name !== m.character) return group;
         const mods = group.mods.map((entry) => {
-          if (entry.name === m.name && entry.folder_name === m.folder_name) {
-            return { ...entry, enabled: true, folder_name: entry.name };
+          const entryLoader = entry.loader || "xxmi";
+          if (entry.character === m.character && entryLoader === loader && entry.name === m.name && entry.folder_name === m.folder_name) {
+            return loader === "eff" ? { ...entry, enabled: true } : { ...entry, enabled: true, folder_name: entry.name };
           }
-          if (entry.enabled && disabledNames.has(entry.name)) {
-            return { ...entry, enabled: false, folder_name: `DISABLED_${entry.name}` };
+          if (entry.enabled && entryLoader === loader && disabledNames.has(entry.name)) {
+            return loader === "eff" ? { ...entry, enabled: false } : { ...entry, enabled: false, folder_name: `DISABLED_${entry.name}` };
           }
           return entry;
         });
@@ -1055,23 +1357,22 @@ function App() {
   async function handleImport() {
     setError("");
     setMsg("");
-    const char = selectedChar || groups[0]?.name;
-    if (!char) return;
+    const char = selectedChar || groups[0]?.name || "";
+    if (!char && groups.length === 0) return;
     try {
       const picked = await open({
         multiple: false,
         filters: [{ name: "压缩包", extensions: ["zip", "rar", "7z"] }],
       });
-      if (typeof picked === "string") {
-        setBusy(true);
-        const name = await invoke<string>("import", { archive: picked, character: char });
-        setMsg(`已导入: ${name}`);
-        await refresh();
+      if (typeof picked !== "string") return;
+      const list = await invoke<ImportCandidate[]>("analyze_imports", { paths: [picked] });
+      if (list.length === 0) {
+        setError("未识别到可导入的内容（支持 zip / rar / 7z 压缩包）");
+        return;
       }
+      setImportCandidates(list.map((it) => ({ ...it, character: char || it.character })));
     } catch (e) {
       setError(String(e));
-    } finally {
-      setBusy(false);
     }
   }
 
@@ -1095,6 +1396,22 @@ function App() {
 
   async function handleApplyPreset(name: string) {
     setError("");
+    const preset = presets.find((p) => p.name === name);
+    if (preset && activeGameId === "endfield") {
+      // 预设只记录 XXMI Mod：若这些角色当前启用了 EFF Mod，应用后会产生跨加载器并发
+      const risky = groups.filter(
+        (g) =>
+          g.mods.some((m) => m.loader === "eff" && m.enabled) &&
+          preset.enabled_mods.some((rp) => rp.startsWith(`${g.name}/`)),
+      );
+      if (risky.length > 0) {
+        const ok = await confirm(
+          `应用预设「${name}」会在以下角色启用 XXMI Mod，而他们当前有已启用的 EFF Mod：\n${risky.map((g) => g.name).join("、")}\n\n同一角色同时启用 XXMI 与 EFF 的 Mod 可能导致游戏崩溃。\n是否仍然应用？`,
+          { title: "加载器冲突提醒", kind: "warning", okLabel: "仍然应用", cancelLabel: "取消" },
+        );
+        if (!ok) return;
+      }
+    }
     try {
       await invoke("apply_preset", { name });
       setMsg(`已应用预设「${name}」`);
@@ -1136,16 +1453,51 @@ function App() {
   }
 
   async function handleBatchImport(
-    items: { path: string; character: string; name: string }[]
+    items: { path: string; character: string; name: string; loader?: string }[]
   ) {
     setError("");
     setMsg("");
     setBusy(true);
     try {
-      const done = await invoke<string[]>("batch_import", { items });
-      setMsg(`已成功导入 ${done.length} 个 Mod`);
-      setImportCandidates(null);
+      // 行内已由用户显式选择导入方式（EFF / XXMI），选择即决定，不再二次弹窗
+      const effItems = items.filter((it) => it.loader === "eff");
+      const xxmiItems = items.filter((it) => (it.loader || "xxmi") !== "eff");
+      const done: string[] = [];
+      const errors: string[] = [];
+      let effDone = 0;
+      for (const it of effItems) {
+        try {
+          const res = await invoke<{ character: string; name: string }>("eff_import", {
+            id: "endfield",
+            path: it.path,
+            character: it.character,
+            name: it.name,
+          });
+          done.push(`${res.character}/${res.name}`);
+          effDone++;
+        } catch (e) {
+          errors.push(`${it.name}: ${String(e)}`);
+        }
+      }
+      if (xxmiItems.length > 0) {
+        try {
+          const names = await invoke<string[]>("batch_import", {
+            items: xxmiItems.map((it) => ({ path: it.path, character: it.character, name: it.name })),
+          });
+          done.push(...names);
+        } catch (e) {
+          errors.push(String(e));
+        }
+      }
       await refresh();
+      setImportCandidates(null);
+      const xxmiDone = done.length - effDone;
+      const summary = `已成功导入 ${done.length} 个 Mod（EFF ${effDone}/${effItems.length} · XXMI ${xxmiDone}/${xxmiItems.length}）`;
+      if (errors.length > 0) {
+        setError(`${summary}\n\n以下导入失败：\n${errors.join("\n")}`);
+      } else {
+        setMsg(summary);
+      }
     } catch (e) {
       setError(String(e));
     } finally {
@@ -1259,6 +1611,15 @@ function App() {
         >
           打开悬浮窗
         </button>
+        {activeGameId === "endfield" && (
+          <button
+            className="eff-notes-btn"
+            title="EFF 加载器的使用须知与注意事项（置顶悬浮窗）"
+            onClick={() => invoke("eff_open_notes").catch((e) => setError(String(e)))}
+          >
+            📖 终末地 EFF 模组必看
+          </button>
+        )}
       </header>
 
       {/* 底部居中浮层提示（自动关闭，悬停暂停） */}
@@ -1388,6 +1749,10 @@ function App() {
                 galleryCardSize={galleryCardSize}
                 setMsg={setMsg}
                 setError={setError}
+                supportsEff={activeGameId === "endfield"}
+                effConfigured={!!effState?.configured}
+                onImportEffArchive={() => void handleEffImportPick("archive", selectedChar)}
+                onImportEffFolder={() => void handleEffImportPick("folder", selectedChar)}
               />
             ) : (
               <CharactersView
@@ -1407,6 +1772,10 @@ function App() {
                 updateKeys={updateKeys}
                 checkingUpdates={checkingUpdates}
                 onCheckUpdates={checkModUpdates}
+                supportsEff={activeGameId === "endfield"}
+                effConfigured={!!effState?.configured}
+                onImportEffArchive={() => void handleEffImportPick("archive", selectedChar)}
+                onImportEffFolder={() => void handleEffImportPick("folder", selectedChar)}
               />
             )
           ) : nav === "market" ? (
@@ -1497,6 +1866,11 @@ function App() {
               onChangeXxmiPath={handleChangeXxmiPath}
               launchConfig={launchConfig}
               onSaveLaunchConfig={handleSaveLaunchConfig}
+              effState={activeGameId === "endfield" ? effState : null}
+              onEffSetRepo={() => void handleEffChooseRepo(false)}
+              onEffEnableJunctions={() => void handleEffEnableJunctions()}
+              onEffMigrate={() => void handleEffMigrate(false)}
+              onEffChooseActive={() => void handleEffChooseActive()}
             />
           )}
         </main>
@@ -1524,6 +1898,80 @@ function App() {
               catch { setError("无法保存提示确认状态，下次进入时可能再次提示。"); }
               setShowNevernessIntro(false); setNav("settings");
             }}>我已了解，前往设置</button></div>
+          </div>
+        </div>
+      )}
+
+      {/* EFF 首次引导：设置 Mod 仓库（仅终末地；用户选择暂不设置后不再弹） */}
+      {effSetupOpen && (
+        <div className="modal-overlay" onClick={(e) => e.stopPropagation()}>
+          <div className="confirm-modal eff-setup-modal" role="dialog" aria-modal="true" aria-labelledby="eff-setup-title">
+            <h3 id="eff-setup-title" className="confirm-title">配置 EFF 模组仓库（明日方舟终末地）</h3>
+            <p className="confirm-text">检测到终末地还支持 <strong>EFF</strong> 加载器的 Mod（存放于游戏目录 <code>plugin\mods</code>）。本管理器可以把 EFF Mod 与 XXMI Mod 纳入同一个角色管理。</p>
+            <p className="confirm-text">管理方式与 PAK 游戏相同：<strong>Mod 实体存放在 EFF 仓库</strong>（按角色分文件夹），启用时在生效目录创建指向仓库的<strong>目录联接</strong>，停用时移除联接。</p>
+            <p className="confirm-text">
+              <strong>EFF 仓库路径要求：</strong>已存在的独立普通文件夹；不能与 EFF 生效目录（<code>plugin\mods</code>）相同或互相包含；<strong>不能放在游戏目录内</strong>。角色缩略图不会存进 EFF 仓库，直接复用 XXMI 同名角色的封面。
+            </p>
+            <div className="confirm-text eff-active-confirm">
+              <div>
+                <strong>请确认自动检测到的 EFF 生效目录</strong>
+                {effState?.active && effState.active_auto ? "（自动推断，仅供核对）" : ""}
+              </div>
+              <div className="eff-active-confirm-row">
+                <code className="download-dir-path" title={effState?.active || ""}>
+                  {effState?.active || "未检测到（设置 EFF 仓库后仍可稍后再确认）"}
+                </code>
+                <button className="panel-btn" onClick={() => void handleEffChooseActive()}>
+                  {effState?.active ? "📁 更改" : "📁 选择"}
+                </button>
+              </div>
+              <div className="eff-active-confirm-hint">
+                启用 EFF Mod 会在该目录创建指向仓库的目录联接。如果检测结果不对（例如游戏装在别的位置），请点击更改手动指定正确的 <code>plugin\mods</code> 文件夹；确认无误则直接进行下一步。
+              </div>
+            </div>
+            <div className="confirm-actions">
+              <button className="confirm-cancel" onClick={() => void handleEffIgnoreSetup()}>暂不设置</button>
+              <button className="confirm-primary" onClick={() => void handleEffChooseRepo(true)}>选择 EFF 仓库文件夹</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* EFF 导入确认弹窗：角色确认 + 加载器错配提醒 */}
+      {effImport && (
+        <div className="modal-overlay" onClick={() => setEffImport(null)}>
+          <div className="confirm-modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+            <div className="confirm-icon">EFF</div>
+            <h3 className="confirm-title">导入 EFF Mod</h3>
+            <p className="confirm-text">将把 <strong>{effImport.name}</strong> 复制到 EFF 仓库的对应角色目录，并在生效目录创建目录联接（自动启用）。不会修改来源文件，不覆盖仓库中的同名 Mod。</p>
+            {effImport.looks_xxmi && (
+              <p className="confirm-warn">⚠ 该文件夹的内容看起来是 XXMI 格式的 Mod（检测到 3DMigoto 特征）。作为 EFF Mod 导入可能无法被 EFF 加载；若同角色另启用了 XXMI 版本，同时生效可能崩溃。</p>
+            )}
+            {!effImport.looks_eff && !effImport.looks_xxmi && (
+              <p className="confirm-warn">⚠ 未检测到 EFF 特征（mod.ini 中没有 source.path / [Mod] format）。请确认这是一个 EFF Mod。</p>
+            )}
+            <div className="eff-import-char-row">
+              <span>所属角色：</span>
+              <select
+                className="panel-select"
+                value={effImport.character}
+                onChange={(e) => setEffImport({ ...effImport, character: e.target.value })}
+              >
+                {!groups.some((g) => g.name === effImport.character) && effImport.character && (
+                  <option value={effImport.character}>{effImport.character}（自动识别）</option>
+                )}
+                {groups.map((g) => (
+                  <option key={g.name} value={g.name}>{g.name}</option>
+                ))}
+              </select>
+            </div>
+            <p className="confirm-text">角色由 EFF Mod 内容（mod.ini 中的资源路径）自动识别；识别不到时可手动指定。</p>
+            <div className="confirm-actions">
+              <button className="confirm-cancel" onClick={() => setEffImport(null)}>取消</button>
+              <button className="confirm-primary" disabled={busy || !effImport.character} onClick={() => void handleEffImportConfirm()}>
+                {busy ? "导入中…" : "确认导入"}
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -1611,6 +2059,7 @@ function App() {
           busy={busy}
           onCancel={() => setImportCandidates(null)}
           onConfirm={handleBatchImport}
+          effEnabled={activeGameId === "endfield" && !!effState?.configured}
         />
       )}
 
@@ -1842,23 +2291,44 @@ function ImportDialog({
   onConfirm,
   pakMode = false,
   error = "",
+  effEnabled = false,
 }: {
   items: ImportCandidate[];
   characters: string[];
   busy: boolean;
   onCancel: () => void;
-  onConfirm: (list: { path: string; character: string; name: string }[]) => void;
+  onConfirm: (list: { path: string; character: string; name: string; loader?: string }[]) => void;
   pakMode?: boolean;
   error?: string;
+  /** 终末地且已配置 EFF 仓库时，允许在行内切换 XXMI / EFF 导入方式 */
+  effEnabled?: boolean;
 }) {
   const [rows, setRows] = useState(
-    items.map((it) => ({
-      ...it,
-      selected: true,
-      character: it.character || "",
-      name: it.name,
-    }))
+    items.map((it) => {
+      const useEff = effEnabled && !!it.looks_eff;
+      return {
+        ...it,
+        selected: true,
+        character: useEff ? (it.eff_character || it.character || "") : (it.character || ""),
+        name: it.name,
+        /** 每行导入方式：EFF 检测项默认 EFF，其余 XXMI */
+        loader: (useEff ? "eff" : "xxmi") as "xxmi" | "eff",
+        xxmiCharacter: it.character || "",
+        effCharacter: it.eff_character || it.character || "",
+      };
+    })
   );
+
+  // 切换某行的导入方式：角色安装位置随之切换到对应侧的候选
+  function switchLoader(index: number, loader: "xxmi" | "eff") {
+    setRows((prev) =>
+      prev.map((r, i) => {
+        if (i !== index || r.loader === loader) return r;
+        const character = loader === "eff" ? (r.effCharacter || r.character) : (r.xxmiCharacter || r.character);
+        return { ...r, loader, character };
+      }),
+    );
+  }
 
   // 本次弹窗内可选的角色列表：包含已有角色 + 本轮新建的（新建后其他行也能直接选）
   const [chars, setChars] = useState<string[]>(characters);
@@ -1874,6 +2344,7 @@ function ImportDialog({
 
   const selectedCount = rows.filter((r) => r.selected && r.character).length;
   const matchedCount = rows.filter((r) => r.character).length;
+  const effCount = rows.filter((r) => r.selected && r.loader === "eff").length;
 
   return (
     <div className="modal-overlay" onClick={onCancel}>
@@ -1886,7 +2357,7 @@ function ImportDialog({
         </div>
 
         <div className="modal-tip">
-          {pakMode ? <>请选择安装位置。支持 ZIP、7z、RAR 压缩包、已解压的 Mod 文件夹与 .pak 文件（同名 .ucas / .utoc 会自动一并导入）；将复制到 Mod 仓库并建立启用联接，不修改来源、不覆盖同名 Mod。</> : <>已识别 <strong>{rows.length}</strong> 项，<span className="ok-text">{matchedCount} 项自动匹配角色</span>。绿色为已匹配，橙色为未匹配，请确认后安装。</>}
+          {pakMode ? <>请选择安装位置。支持 ZIP、7z、RAR 压缩包、已解压的 Mod 文件夹与 .pak 文件（同名 .ucas / .utoc 会自动一并导入）；将复制到 Mod 仓库并建立启用联接，不修改来源、不覆盖同名 Mod。</> : <>已识别 <strong>{rows.length}</strong> 项，<span className="ok-text">{matchedCount} 项自动匹配角色</span>。绿色为已匹配，橙色为未匹配，请确认后安装。{effCount > 0 && <>检测到 <strong>{effCount}</strong> 项疑似 EFF Mod，已默认按 <strong>EFF</strong> 导入，可在行内切换为 XXMI。</>}</>}
           {error && <p role="alert">{error}</p>}
         </div>
 
@@ -1923,6 +2394,38 @@ function ImportDialog({
                   {/\.(zip|rar|7z)$/i.test(r.path) ? "" : "📁 "}
                   {r.path.split(/[\\/]/).pop()}
                 </div>
+                {r.looks_eff && effEnabled && (
+                  <div
+                    className={`import-loader-choice ${r.loader === "eff" ? "is-eff" : "is-xxmi"}`}
+                    title="检测到 EFF 的 mod.ini 特征（source.path / [Mod] format）。选择导入方式：EFF 走 EFF 仓库 + 目录联接；XXMI 走 Mods 目录 + DISABLED_ 前缀。同角色同时启用两种加载器的 Mod 可能导致游戏崩溃"
+                  >
+                    <span className="import-loader-badge">⚡ 检测为 EFF Mod</span>
+                    <span className="import-loader-label">导入方式</span>
+                    <div className="import-loader-seg">
+                      <button
+                        type="button"
+                        className={`loader-chip ${r.loader === "eff" ? "active eff" : ""}`}
+                        onClick={() => switchLoader(i, "eff")}
+                      >
+                        EFF
+                      </button>
+                      <button
+                        type="button"
+                        className={`loader-chip ${r.loader !== "eff" ? "active xxmi" : ""}`}
+                        onClick={() => switchLoader(i, "xxmi")}
+                      >
+                        XXMI
+                      </button>
+                    </div>
+                    {r.loader === "eff" && <span className="import-loader-hint">导入 EFF 仓库并自动启用（目录联接）</span>}
+                    {r.loader !== "eff" && <span className="import-loader-hint warn">⚠ 与检测结果不一致，可能无法被 XXMI 加载</span>}
+                  </div>
+                )}
+                {r.looks_eff && !effEnabled && (
+                  <div className="import-loader-warn" title="检测到 EFF 的 mod.ini 特征（source.path / [Mod] format）；作为 XXMI Mod 导入可能无效，若同角色另有 EFF Mod 同时生效可能崩溃">
+                    ⚠ 疑似 EFF Mod，请先在系统设置配置 EFF 仓库后再选择按 EFF 导入（仅终末地支持）
+                  </div>
+                )}
               </div>
               <div className="col-char">
                 <CharacterPicker
@@ -1952,6 +2455,7 @@ function ImportDialog({
                       path: r.path,
                       character: r.character,
                       name: r.name,
+                      loader: r.loader,
                     }))
                 )
               }
@@ -2288,6 +2792,10 @@ function CharactersView({
   onCheckUpdates,
   pakMode = false,
   onPickFolder,
+  supportsEff = false,
+  effConfigured = false,
+  onImportEffArchive,
+  onImportEffFolder,
 }: {
   groups: CharacterGroup[];
   gameId: string;
@@ -2310,6 +2818,14 @@ function CharactersView({
   /** 触发更新检测 */
   onCheckUpdates: (force?: boolean) => void;
   pakMode?: boolean;
+  /** 终末地：是否支持 EFF 加载器 */
+  supportsEff?: boolean;
+  /** 终末地：是否已配置 EFF 仓库 */
+  effConfigured?: boolean;
+  /** 终末地：导入 EFF 压缩包 */
+  onImportEffArchive?: () => void;
+  /** 终末地：导入 EFF 文件夹 */
+  onImportEffFolder?: () => void;
 }) {
   const [editing, setEditing] = useState<string>("");
   const [editValue, setEditValue] = useState("");
@@ -2342,9 +2858,11 @@ function CharactersView({
       setCoverBusy("");
     }
   }
-  const [filter, setFilter] = useState<"all" | "hasMods" | "hasEnabled" | "hasUpdates">(() => {
+  const [filter, setFilter] = useState<"all" | "hasMods" | "hasEnabled" | "hasUpdates" | "dual">(() => {
     const saved = localStorage.getItem("qaqm.characterFilter");
-    return saved === "hasMods" || saved === "hasEnabled" || (!pakMode && saved === "hasUpdates") ? saved as "hasMods" | "hasEnabled" | "hasUpdates" : "all";
+    const valid = saved === "hasMods" || saved === "hasEnabled" || saved === "dual"
+      || (!pakMode && saved === "hasUpdates");
+    return valid ? saved as "hasMods" | "hasEnabled" | "hasUpdates" | "dual" : "all";
   });
   const [sortBy, setSortBy] = useState<"recent" | "mods" | "name" | "custom">(() => {
     const saved = localStorage.getItem("qaqm.characterSort");
@@ -2387,6 +2905,11 @@ function CharactersView({
       // 角色（或其分区）下存在有新版本的市场安装 Mod
       return g.mods.some((m) => updateKeys.includes(m.rel_path)) ||
         g.mods.some((m) => updateKeys.includes(`${g.name}/${m.folder_name}`));
+    }
+    if (filter === "dual") {
+      // 双加载器：同一角色同时启用了 XXMI 与 EFF 的 Mod（可能崩溃的危险组合）
+      return g.mods.some((m) => m.loader === "eff" && m.enabled) &&
+        g.mods.some((m) => (m.loader || "xxmi") !== "eff" && m.enabled);
     }
     return true;
   });
@@ -2783,6 +3306,16 @@ function CharactersView({
                 📁 导入文件夹
               </button>
             )}
+            {supportsEff && effConfigured && onImportEffArchive && (
+              <button className="panel-btn eff-import-btn" onClick={onImportEffArchive} title="把 zip / 7z / rar 压缩包导入 EFF 仓库（自动识别角色，目录联接启停）">
+                ＋ EFF 压缩包
+              </button>
+            )}
+            {supportsEff && effConfigured && onImportEffFolder && (
+              <button className="panel-btn eff-import-btn" onClick={onImportEffFolder} title="把已解压的 EFF Mod 文件夹导入 EFF 仓库（自动识别角色）">
+                📁 EFF 文件夹
+              </button>
+            )}
             <button
               className="panel-btn"
               disabled={pakMode}
@@ -2823,18 +3356,25 @@ function CharactersView({
               ["all", "全部角色"],
               ["hasEnabled", "启用中"],
               ["hasUpdates", checkingUpdates ? "检测中…" : "有更新"],
-            ] as const
+              ...(gameId === "endfield"
+                ? [["dual", "双加载器"] as ["dual", string]]
+                : []),
+            ] as [string, string][]
           ).map(([k, label]) => (
             <button
               key={k}
-              disabled={pakMode && k === "hasUpdates"}
-              className={`sort-chip ${filter === k ? "active" : ""}`}
+              disabled={pakMode && (k === "hasUpdates" || k === "dual")}
+              className={`sort-chip ${filter === k ? "active" : ""} ${k === "dual" ? "dual-chip" : ""}`}
               onClick={() => {
-                setFilter(k);
+                setFilter(k as typeof filter);
                 localStorage.setItem("qaqm.characterFilter", k);
                 if (k === "hasUpdates") onCheckUpdates();
               }}
-              title={k === "hasUpdates" ? "显示检测到有新版本的市场安装 Mod" : undefined}
+              title={k === "dual"
+                ? "显示同时启用了 XXMI 与 EFF Mod 的角色（该组合可能导致游戏崩溃）"
+                : k === "hasUpdates"
+                  ? "显示检测到有新版本的市场安装 Mod"
+                  : undefined}
             >
               {label}
             </button>
@@ -2932,11 +3472,25 @@ function CharactersView({
               <div className="char-cover">
                 {(() => {
                   const updCount = g.mods.filter((m) => updateKeys.includes(m.rel_path)).length;
-                  return updCount > 0 ? (
-                    <span className="char-update-badge" title={`${updCount} 个 Mod 有新版本`}>
-                      ⬆ {updCount}
-                    </span>
-                  ) : null;
+                  const effOn = g.mods.some((m) => m.loader === "eff" && m.enabled);
+                  const xxmiOn = g.mods.some((m) => (m.loader || "xxmi") !== "eff" && m.enabled);
+                  return (
+                    <>
+                      {updCount > 0 ? (
+                        <span className="char-update-badge" title={`${updCount} 个 Mod 有新版本`}>
+                          ⬆ {updCount}
+                        </span>
+                      ) : null}
+                      {effOn && xxmiOn && (
+                        <span
+                          className="char-conflict-badge"
+                          title="该角色同时启用了 XXMI 与 EFF 的 Mod，同时生效可能导致游戏崩溃"
+                        >
+                          ⚠ 双加载器
+                        </span>
+                      )}
+                    </>
+                  );
                 })()}
                 <Cover
                   key={`${g.name}-${g.cover}-${coverBust[g.name] || 0}`}
@@ -3038,6 +3592,10 @@ function CharacterDetailView({
   galleryCardSize,
   setMsg,
   setError,
+  supportsEff = false,
+  effConfigured = false,
+  onImportEffArchive,
+  onImportEffFolder,
 }: {
   group: CharacterGroup;
   /** 全部角色名（Mod 移动的目标选择列表） */
@@ -3056,8 +3614,16 @@ function CharacterDetailView({
   galleryCardSize: number;
   setMsg: (s: string) => void;
   setError: (s: string) => void;
+  /** 终末地：是否支持 EFF 加载器 */
+  supportsEff?: boolean;
+  /** 终末地：是否已配置 EFF 仓库 */
+  effConfigured?: boolean;
+  /** 终末地：导入 EFF 压缩包 */
+  onImportEffArchive?: () => void;
+  /** 终末地：导入 EFF 文件夹 */
+  onImportEffFolder?: () => void;
 }) {
-  const [selectedName, setSelectedName] = useState<string>("");
+  const [selectedKey, setSelectedKey] = useState<string>("");
   const [dragOver, setDragOver] = useState(false);
   const [coverBust, setCoverBust] = useState(Date.now());
   const [saveMsg, setSaveMsg] = useState("");
@@ -3102,27 +3668,30 @@ function CharacterDetailView({
   const [hkEditing, setHkEditing] = useState<{ section: string; desc: string } | null>(null);
   const [hkCaptured, setHkCaptured] = useState("");
 
-  const selRel = selectedName ? `${group.name}/${selectedName}` : "";
+  // 当前选中的 Mod（key = rel_path，XXMI 与 EFF 同名也不会冲突）
+  const selected = group.mods.find((m) => m.rel_path === selectedKey);
+  const selectedIsEff = selected?.loader === "eff";
+  const selRel = selected && !selectedIsEff ? selected.rel_path : "";
   const selNote = notes[selRel] || "";
   const selPinned = pinned.includes(selRel);
 
-  // 快捷键随选中 mod 加载
+  // 快捷键随选中 mod 加载（EFF Mod 由 mod.ini 控制，不解析）
   useEffect(() => {
-    if (!selectedName) {
+    if (!selectedKey || selectedIsEff) {
       setHotkeys(null);
       return;
     }
     let alive = true;
     invoke<ModHotkey[]>("get_mod_hotkeys", {
       character: group.name,
-      modName: selectedName,
+      modName: selected!.name,
     })
       .then((list) => alive && setHotkeys(list))
       .catch(() => alive && setHotkeys([]));
     return () => {
       alive = false;
     };
-  }, [group.name, selectedName, coverBust]);
+  }, [group.name, selectedKey, selectedIsEff, coverBust]);
 
   // 快捷键捕获：编辑模式下拦截键盘输入（QAQM 同款映射）
   useEffect(() => {
@@ -3161,15 +3730,15 @@ function CharacterDetailView({
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hkEditing, hkCaptured, selectedName]);
+  }, [hkEditing, hkCaptured, selectedKey]);
 
   async function saveHotkey() {
-    if (!hkEditing || !hkCaptured || !selectedName) return;
+    if (!hkEditing || !hkCaptured || !selected || selectedIsEff) return;
     const formatted = hkCaptured.replace(/\s*\+\s*/g, " ");
     try {
       await invoke("set_mod_hotkey", {
         character: group.name,
-        modName: selectedName,
+        modName: selected.name,
         section: hkEditing.section,
         newKey: formatted,
       });
@@ -3183,11 +3752,11 @@ function CharacterDetailView({
   }
 
   async function handleTogglePin() {
-    if (!selectedName) return;
+    if (!selected || selectedIsEff) return;
     try {
       const now = await invoke<boolean>("toggle_mod_pin", {
         character: group.name,
-        modName: selectedName,
+        modName: selected.name,
       });
       setPinned((prev) => {
         const next = prev.filter((p) => p !== selRel);
@@ -3202,14 +3771,14 @@ function CharacterDetailView({
   async function handleRenameModCommit() {
     const newName = renameModVal.trim();
     setRenamingMod(false);
-    if (!newName || newName === selectedName) return;
+    if (!newName || !selected || selectedIsEff || newName === selected.name) return;
     try {
       await invoke<string>("rename_mod", {
         character: group.name,
-        oldName: selectedName,
+        oldName: selected.name,
         newName,
       });
-      setSelectedName(newName);
+      setSelectedKey(`${group.name}/${newName}`);
       setSaveMsg(`已重命名为「${newName}」`);
       onRefresh();
     } catch (e) {
@@ -3218,10 +3787,11 @@ function CharacterDetailView({
   }
 
   function saveNote() {
+    if (!selected || selectedIsEff) return;
     setEditingNote(false);
     invoke("set_mod_note", {
       character: group.name,
-      modName: selectedName,
+      modName: selected.name,
       note: noteDraft,
     })
       .then(() => {
@@ -3344,20 +3914,24 @@ function CharacterDetailView({
   // 默认选中第一个启用中的 mod，否则第一个
   useEffect(() => {
     if (group.mods.length === 0) {
-      setSelectedName("");
+      setSelectedKey("");
       return;
     }
-    if (!group.mods.some((m) => m.name === selectedName)) {
+    if (!group.mods.some((m) => m.rel_path === selectedKey)) {
       const firstEnabled = group.mods.find((m) => m.enabled) || group.mods[0];
-      setSelectedName(firstEnabled.name);
+      setSelectedKey(firstEnabled.rel_path);
     }
   }, [group]);
 
-  const selected = group.mods.find((m) => m.name === selectedName);
+  // 加载器筛选（仅终末地显示）
+  const [loaderFilter, setLoaderFilter] = useState<"all" | "xxmi" | "eff">("all");
 
   // 过滤 + 排序
   const visibleMods = (() => {
     let list = sectionMods;
+    if (loaderFilter !== "all") {
+      list = list.filter((m) => (m.loader || "xxmi") === loaderFilter);
+    }
     const q = search.trim().toLowerCase();
     if (q) {
       list = list.filter(
@@ -3420,7 +3994,7 @@ function CharacterDetailView({
         folderName: target.folder_name,
       });
       setSaveMsg(`「${target.name}」已移到回收站`);
-      if (selectedName === target.name) setSelectedName("");
+      if (selectedKey === target.rel_path) setSelectedKey("");
       onRefresh();
     } catch (e) {
       setSaveMsg(`删除失败：${String(e)}`);
@@ -3430,6 +4004,10 @@ function CharacterDetailView({
   // 把图片写入 mod 目录作为 _cover.png
   async function applyImage(blob: Blob) {
     if (!selected || saving) return;
+    if (selectedIsEff) {
+      setSaveMsg("EFF Mod 的预览图由 Mod 自带（preview.*），不支持替换");
+      return;
+    }
     setSaving(true);
     setSaveMsg("");
     try {
@@ -3505,6 +4083,16 @@ function CharacterDetailView({
             >
               {viewMode === "list" ? "🖼 进入画廊" : "☰ 进入列表"}
             </button>
+            {supportsEff && effConfigured && onImportEffArchive && (
+              <button className="gallery-btn eff-import-btn" onClick={onImportEffArchive} title="把 zip / 7z / rar 压缩包导入 EFF 仓库（自动识别角色）">
+                ＋ EFF 压缩包
+              </button>
+            )}
+            {supportsEff && effConfigured && onImportEffFolder && (
+              <button className="gallery-btn eff-import-btn" onClick={onImportEffFolder} title="把已解压的 EFF Mod 文件夹导入 EFF 仓库">
+                📁 EFF 文件夹
+              </button>
+            )}
             <button className="primary" onClick={onImport} disabled={busy}>
               {busy ? "导入中…" : "＋ 导入 Mod"}
             </button>
@@ -3679,6 +4267,27 @@ function CharacterDetailView({
               </button>
             ))}
           </div>
+          {supportsEff && effConfigured && (
+            <div className="sort-group">
+              <span className="sort-label">加载器</span>
+              {(
+                [
+                  ["all", "全部"],
+                  ["xxmi", "XXMI"],
+                  ["eff", "EFF"],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  className={`sort-chip ${loaderFilter === key ? "active" : ""}`}
+                  onClick={() => setLoaderFilter(key)}
+                  title={key === "eff" ? "只显示 EFF Mod" : key === "xxmi" ? "只显示 XXMI Mod" : undefined}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
           <span className="mod-count-hint">
             {visibleMods.length} / {group.total_count}
           </span>
@@ -3688,41 +4297,60 @@ function CharacterDetailView({
           <div className="detail-mod-list">
             {visibleMods.map((m) => (
               <div
-                key={m.name}
-                className={`detail-mod-row ${m.name === selectedName ? "active" : ""} ${
+                key={m.rel_path}
+                className={`detail-mod-row ${m.rel_path === selectedKey ? "active" : ""} ${
                   m.enabled ? "on" : "off"
                 }`}
-                onClick={() => setSelectedName(m.name)}
+                onClick={() => setSelectedKey(m.rel_path)}
               >
                 <label className="switch" onClick={(e) => e.stopPropagation()}>
                   <input type="checkbox" checked={m.enabled} onChange={() => handleRowToggle(m)} />
                   <span className="slider" />
                 </label>
                 <div className="row-info">
-                  <div className="row-name">{m.name}</div>
+                  <div className="row-name">
+                    <span className={`loader-tag ${m.loader === "eff" ? "eff" : "xxmi"}`}>
+                      {m.loader === "eff" ? "EFF" : "XXMI"}
+                    </span>
+                    {m.name}
+                    {m.suspect && (
+                      <span
+                        className="loader-suspect"
+                        title={m.suspect === "eff"
+                          ? "该文件夹内容是 EFF 格式的 Mod，但放在了 XXMI 的 Mods 目录中；可能无法被 XXMI 加载，若同角色另有 EFF Mod 同时生效可能崩溃"
+                          : "该文件夹内容是 XXMI 格式的 Mod，但放在了 EFF 仓库中；EFF 无法识别 3DMigoto 结构"}
+                      >
+                        ⚠ 疑似{m.suspect.toUpperCase()} Mod 错放
+                      </span>
+                    )}
+                  </div>
                   <div className="row-sub">{m.folder_name}</div>
                 </div>
-                <button
-                  className="row-move"
-                  title="移动到其它角色"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setMoveTarget("");
-                    setMoving(m);
-                  }}
-                >
-                  ⇄
-                </button>
-                <button
-                  className="row-delete"
-                  title="删除此 Mod（移到回收站）"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setDeleting(m);
-                  }}
-                >
-                  ✕
-                </button>
+                {m.loader !== "eff" && (
+                  <button
+                    className="row-move"
+                    title="移动到其它角色"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setMoveTarget("");
+                      setMoving(m);
+                    }}
+                  >
+                    ⇄
+                  </button>
+                )}
+                {m.loader !== "eff" && (
+                  <button
+                    className="row-delete"
+                    title="删除此 Mod（移到回收站）"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setDeleting(m);
+                    }}
+                  >
+                    ✕
+                  </button>
+                )}
               </div>
             ))}
 
@@ -3743,18 +4371,18 @@ function CharacterDetailView({
             <div className="gallery-grid" style={{ "--gallery-card-w": `${galleryCardSize}px` } as React.CSSProperties}>
               {visibleMods.map((m) => (
                 <div
-                  key={m.name}
+                  key={m.rel_path}
                   className={`gallery-card ${m.enabled ? "enabled" : "disabled"} ${
-                    m.name === selectedName ? "selected" : ""
-                  }`}
+                    m.rel_path === selectedKey ? "selected" : ""
+                  } ${m.loader === "eff" ? "eff-card" : ""}`}
                   title={m.folder_name}
-                  onClick={() => setSelectedName(m.name)}
+                  onClick={() => setSelectedKey(m.rel_path)}
                 >
                   <div className="gallery-cover">
                     {m.cover ? (
                       <Cover
-                        key={`${m.folder_name}-${coverBust}`}
-                        basePath={modsPath}
+                        key={`${m.rel_path}-${coverBust}`}
+                        basePath={m.base_path || modsPath}
                         character={group.name}
                         cover={`${m.folder_name}/${m.cover}`}
                         bust={coverBust}
@@ -3762,9 +4390,13 @@ function CharacterDetailView({
                     ) : (
                       <span className="gallery-cover-placeholder">🖼️</span>
                     )}
+                    <span className={`gallery-loader-tag ${m.loader === "eff" ? "eff" : "xxmi"}`}>
+                      {m.loader === "eff" ? "EFF" : "XXMI"}
+                    </span>
+                    {m.suspect && <span className="gallery-suspect" title="疑似加载器错放的 Mod">⚠</span>}
                   </div>
                   <div className="gallery-card-bar">
-                    {pinned.includes(`${group.name}/${m.name}`) && (
+                    {m.loader !== "eff" && pinned.includes(`${group.name}/${m.name}`) && (
                       <span className="gallery-pin" title="已置顶">
                         📌
                       </span>
@@ -3803,6 +4435,16 @@ function CharacterDetailView({
               onDoubleClick={(e) => {
                 if (!selected.cover) return;
                 e.preventDefault();
+                if (selectedIsEff) {
+                  void invoke("eff_open_image", {
+                    id: "endfield",
+                    character: selected.character,
+                    name: selected.folder_name,
+                    cover: selected.cover,
+                    title: selected.name,
+                  }).catch((err) => setSaveMsg(`打开图片失败：${String(err)}`));
+                  return;
+                }
                 void invoke("open_mod_image", {
                   character: group.name,
                   folderName: selected.folder_name,
@@ -3818,6 +4460,10 @@ function CharacterDetailView({
               onDrop={(e) => {
                 e.preventDefault();
                 setDragOver(false);
+                if (selectedIsEff) {
+                  setSaveMsg("EFF Mod 的预览图由 Mod 自带（preview.*），不支持替换");
+                  return;
+                }
                 const file = e.dataTransfer.files?.[0];
                 if (file && file.type.startsWith("image/")) {
                   applyImage(file);
@@ -3828,19 +4474,19 @@ function CharacterDetailView({
             >
               {selected.cover ? (
                 <Cover
-                  key={`${selected.folder_name}-${coverBust}`}
-                  basePath={modsPath}
+                  key={`${selected.rel_path}-${coverBust}`}
+                  basePath={selected.base_path || modsPath}
                   character={group.name}
                   cover={`${selected.folder_name}/${selected.cover}`}
                   bust={coverBust}
                 />
               ) : (
                 <span className="preview-placeholder">
-                  {saving ? "保存中…" : "拖入图片 / Ctrl+V 粘贴设置预览图"}
+                  {saving ? "保存中…" : selectedIsEff ? "该 EFF Mod 没有自带预览图" : "拖入图片 / Ctrl+V 粘贴设置预览图"}
                 </span>
               )}
               <div className="preview-overlay">
-                <span>{selected.cover ? "拖入图片 / Ctrl+V 粘贴替换 · 双击悬浮看原图" : "拖入图片 或 Ctrl+V 粘贴"}</span>
+                <span>{selected.cover ? (selectedIsEff ? "双击悬浮看原图" : "拖入图片 / Ctrl+V 粘贴替换 · 双击悬浮看原图") : (selectedIsEff ? "无自带预览图" : "拖入图片 或 Ctrl+V 粘贴")}</span>
               </div>
             </div>
 
@@ -3863,21 +4509,45 @@ function CharacterDetailView({
                 />
               ) : (
                 <>
-                  <h3 className="detail-title">{selected.name}</h3>
-                  <button
-                    className="rename-chip"
-                    title="重命名 Mod"
-                    onClick={() => {
-                      setRenameModVal(selected.name);
-                      setRenamingMod(true);
-                    }}
-                  >
-                    ✏️ 重命名
-                  </button>
+                  <h3 className="detail-title">
+                    <span className={`loader-tag ${selectedIsEff ? "eff" : "xxmi"}`}>
+                      {selectedIsEff ? "EFF" : "XXMI"}
+                    </span>
+                    {selected.name}
+                  </h3>
+                  {!selectedIsEff && (
+                    <button
+                      className="rename-chip"
+                      title="重命名 Mod"
+                      onClick={() => {
+                        setRenameModVal(selected.name);
+                        setRenamingMod(true);
+                      }}
+                    >
+                      ✏️ 重命名
+                    </button>
+                  )}
                 </>
               )}
             </div>
 
+            {selectedIsEff && (
+              <div className="panel-box eff-info-box">
+                <div className="panel-box-row">
+                  <div className="panel-box-head">
+                    <span className="panel-box-title">EFF Mod</span>
+                    <span className="panel-box-hint">由 EFF 加载器（mod.ini）驱动</span>
+                  </div>
+                  <div className="eff-info-body">
+                    <p>管理器通过「目录联接」控制启用：启用时在游戏 plugin\mods 中建立指向 EFF 仓库的联接，停用时移除联接。Mod 的切换热键、参数由作者在 mod.ini 中定义（游戏内 Ins 打开 EFF 面板）。</p>
+                    {selected.conflict && <p role="alert">生效目录中存在同名冲突项，无法判断启用状态，请检查 plugin\mods。</p>}
+                    {selected.suspect && <p role="alert">该文件夹内容看起来是 XXMI 格式的 Mod，EFF 无法识别 3DMigoto 结构。</p>}
+                  </div>
+                </div>
+              </div>
+            )}
+
+{!selectedIsEff && (<>
             {/* 外观分区（下拉，含统计） */}
             <div className="panel-box">
               <div className="panel-box-row">
@@ -3915,6 +4585,8 @@ function CharacterDetailView({
               </div>
             </div>
 
+</>)}
+{!selectedIsEff && (<>
             {/* 备注 */}
             <div className="panel-box note-box">
               <div className="panel-box-row">
@@ -3968,12 +4640,14 @@ function CharacterDetailView({
               </div>
             </div>
 
+</>)}
             {/* 状态 */}
             <div className="detail-status">
               <span className={`status-dot ${selected.enabled ? "on" : "off"}`} />
               {selected.enabled ? "已启用" : "已停用"}
             </div>
 
+{!selectedIsEff && (<>
             {/* 快捷键（解析 mod.ini [Key*] 段，可直接改键） */}
             <div className="panel-box hk-box">
               <div className="panel-box-row">
@@ -4047,28 +4721,45 @@ function CharacterDetailView({
               </div>
             </div>
 
+</>)}
             {/* 操作按钮行（QAQM 式） */}
             <div className="panel-actions">
-              <button
-                className={selPinned ? "pin-btn active" : "pin-btn"}
-                onClick={handleTogglePin}
-                title={selPinned ? "取消置顶" : "置顶此 Mod（排序时优先显示）"}
-              >
-                {selPinned ? "📌 取消置顶" : "🔺 置顶"}
-              </button>
-              <button className="panel-btn" onClick={() => handleOpenFolder(selected)}>
-                📁 源文件
-              </button>
-              <button className="panel-btn repair" disabled title="功能开发中（待办 3）">
-                🛠 修复
-              </button>
-              <button
-                className="panel-btn delete"
-                onClick={() => setDeleting(selected)}
-                title="删除此 Mod（移到回收站）"
-              >
-                🗑 删除
-              </button>
+              {selectedIsEff ? (
+                <button
+                  className="panel-btn"
+                  onClick={() => {
+                    void invoke("eff_open_folder", { id: "endfield", character: selected.character, name: selected.folder_name })
+                      .then(() => setSaveMsg(""))
+                      .catch((err) => setSaveMsg(`打开失败：${String(err)}`));
+                  }}
+                  title="在资源管理器中打开 EFF 仓库里的 Mod 文件夹"
+                >
+                  📁 仓库文件夹
+                </button>
+              ) : (
+                <>
+                  <button
+                    className={selPinned ? "pin-btn active" : "pin-btn"}
+                    onClick={handleTogglePin}
+                    title={selPinned ? "取消置顶" : "置顶此 Mod（排序时优先显示）"}
+                  >
+                    {selPinned ? "📌 取消置顶" : "🔺 置顶"}
+                  </button>
+                  <button className="panel-btn" onClick={() => handleOpenFolder(selected)}>
+                    📁 源文件
+                  </button>
+                  <button className="panel-btn repair" disabled title="功能开发中（待办 3）">
+                    🛠 修复
+                  </button>
+                  <button
+                    className="panel-btn delete"
+                    onClick={() => setDeleting(selected)}
+                    title="删除此 Mod（移到回收站）"
+                  >
+                    🗑 删除
+                  </button>
+                </>
+              )}
             </div>
           </>
         ) : (
@@ -5815,9 +6506,11 @@ type AppUpdateInfo = {
 /** 「关于」页面 */
 function AboutView() {
   const AUTHOR_URL = "https://github.com/KobayashiWakaba1211";
+  /** 项目仓库（开源主页 / 发布页入口） */
+  const REPO_URL = "https://github.com/KobayashiWakaba1211/KobayashiWakaba-ModManager";
   // 版本号从运行时读取（tauri.conf.json 的 version），避免手动同步遗漏；
   // 读取失败时回退到打包时的常量（tauri build 会注入 TAURI_ENV_* ？不可靠，故再留一份手写兜底）
-  const FALLBACK_VERSION = "0.5.2";
+  const FALLBACK_VERSION = "0.6.0";
   const [appVersion, setAppVersion] = useState(FALLBACK_VERSION);
 
   // 完整许可清单：悬浮预览 + 点击打开 txt
@@ -5876,6 +6569,8 @@ function AboutView() {
   const [updChecking, setUpdChecking] = useState(false);
   const [updInfo, setUpdInfo] = useState<AppUpdateInfo | null>(null);
   const [updErr, setUpdErr] = useState("");
+  // 项目仓库按钮的打开失败提示
+  const [repoErr, setRepoErr] = useState("");
 
   function checkUpdate() {
     if (updChecking) return;
@@ -5951,11 +6646,22 @@ function AboutView() {
               开发本意是降低使用门槛，让刚接触模组的新手也能轻松使用。
             </p>
 
-            {/* 检查更新 */}
+            {/* 检查更新 + 项目仓库 */}
             <div className="update-row">
               <button className="panel-btn" onClick={checkUpdate} disabled={updChecking}>
                 {updChecking ? "检查中…" : "🔄 检查更新"}
               </button>
+              <button
+                className="panel-btn"
+                title={REPO_URL}
+                onClick={() => {
+                  setRepoErr("");
+                  void openUrl(REPO_URL).catch((e) => setRepoErr(String(e)));
+                }}
+              >
+                📦 项目仓库
+              </button>
+              {repoErr && <span className="update-err">打开失败：{repoErr}</span>}
               {updInfo && !updErr && (
                 <span className={updInfo.hasUpdate ? "update-ok" : "update-latest"}>
                   {updInfo.hasUpdate
@@ -6007,12 +6713,35 @@ function AboutView() {
           </div>
         </section>
 
-        {/* 开发计划 */}
+        {/* 更新日志 */}
         <section className="about-section">
-          <h3 className="settings-section-title">开发计划</h3>
+          <h3 className="settings-section-title">更新日志</h3>
           <div className="about-card">
+            <p className="about-text">
+              <strong>本次更新（终末地 EFF 加载器支持）</strong>
+            </p>
             <ul className="about-list">
-              <li>暂无进一步开发计划，目前仅计划逐步补全所支持游戏的缩略图。</li>
+              <li>
+                终末地新增 <strong>EFF 加载器</strong>支持：EFF Mod 与 XXMI Mod 在同一角色下统一管理，
+                启用/停用通过 Windows <strong>目录联接</strong>完成，Mod 实体统一存放在 EFF 仓库，原始文件不进游戏目录；
+              </li>
+              <li>
+                按 Mod <strong>内容</strong>自动识别所属角色（不依赖文件夹名），导入时自动归档；生效目录中的实体
+                EFF Mod 可一键迁移到仓库并在原位换成联接；
+              </li>
+              <li>
+                拖拽 / 批量导入时<strong>自动检测 Mod 类型</strong>，疑似 EFF 的 Mod 可在弹窗内二次选择按 EFF 或
+                XXMI 导入，错放与错配均有提醒；
+              </li>
+              <li>
+                同一角色同时启用 XXMI 与 EFF 的 Mod 时<strong>弹窗提醒</strong>（该组合可能导致游戏崩溃，不阻止继续）；
+                角色一览新增「⚠ 双加载器」标记与筛选，一键找出所有危险组合；
+              </li>
+              <li>
+                新增「📖 终末地 EFF 模组必看」须知悬浮窗（首次配置后自动展示一次），内置
+                <strong> EFF 官方模组管理器</strong>推荐入口；
+              </li>
+              <li>关于页新增「项目仓库」入口。</li>
             </ul>
           </div>
         </section>
@@ -6286,6 +7015,11 @@ function SettingsView({
   onChangeXxmiPath,
   launchConfig,
   onSaveLaunchConfig,
+  effState,
+  onEffSetRepo,
+  onEffEnableJunctions,
+  onEffMigrate,
+  onEffChooseActive,
 }: {
   downloadDir: string;
   onChangeDownloadDir: () => void;
@@ -6319,6 +7053,16 @@ function SettingsView({
     launch_mode?: string;
     launch_args?: string;
   }) => void;
+  /** 终末地：EFF 状态（null = 当前游戏不是终末地） */
+  effState: EffState | null;
+  /** 终末地：设置/更改 EFF 仓库 */
+  onEffSetRepo: () => void;
+  /** 终末地：写入 eff.ini 开启目录联接 */
+  onEffEnableJunctions: () => void;
+  /** 终末地：迁移生效目录中的实体 EFF Mod */
+  onEffMigrate: () => void;
+  /** 终末地：手动指定 EFF 生效目录 */
+  onEffChooseActive: () => void;
 }) {
   const [auroraPath, setAuroraPath] = useState(() => localStorage.getItem("emm.neverness.aurora_launcher") || "");
   const [auroraError, setAuroraError] = useState("");
@@ -6513,6 +7257,50 @@ function SettingsView({
           </p>}
         </div>
       </div>
+
+      {activeGameId === "endfield" && effState && (
+        <div className="settings-section">
+          <h3 className="settings-section-title">EFF 模组（明日方舟终末地）</h3>
+          <div className="persist-card">
+            <div className="persist-row download-dir-row">
+              <span className="download-dir-label">EFF Mod 仓库：<strong className="download-dir-path" title={effState.repo}>{effState.repo || "（尚未设置）"}</strong></span>
+              <button className="panel-btn" onClick={onEffSetRepo}>{effState.repo ? "📁 更改仓库" : "📁 设置仓库"}</button>
+            </div>
+            <div className="persist-row download-dir-row">
+              <span className="download-dir-label">
+                EFF 生效目录：
+                <strong className="download-dir-path" title={effState.active}>
+                  {effState.active || "（未检测到，请手动指定）"}{effState.active && effState.active_auto ? "（自动推断）" : ""}
+                </strong>
+              </span>
+              <button className="panel-btn" onClick={onEffChooseActive}>📁 选择</button>
+            </div>
+            <div className="persist-row download-dir-row">
+              <span className="download-dir-label">目录联接功能：<strong>{effState.junction_enabled ? "已开启（allow_mod_junctions=true）" : "未开启"}</strong></span>
+              {!effState.junction_enabled && (
+                <button className="panel-btn" onClick={onEffEnableJunctions} disabled={!effState.eff_ini}>写入 eff.ini 开启</button>
+              )}
+            </div>
+            {effState.unmanaged.length > 0 && (
+              <div className="persist-row download-dir-row">
+                <span className="download-dir-label">
+                  待迁移实体 Mod（{effState.unmanaged.length}）：
+                  <strong className="download-dir-path" title={effState.unmanaged.join("\n")}>{effState.unmanaged.join("、")}</strong>
+                </span>
+                <button className="panel-btn" onClick={onEffMigrate}>迁移并换成联接</button>
+              </div>
+            )}
+            <p className="persist-desc">
+              EFF 仓库要求：已存在的独立普通文件夹，不能与生效目录互相包含，也不能放在游戏目录内。启用/停用通过目录联接完成，Mod 实体保留在仓库中；角色缩略图复用 XXMI 同名角色的封面。启用/停用后在游戏内按 <strong>F10</strong> 或重启游戏生效。
+            </p>
+            {effState.unmanaged.length > 0 && (
+              <p className="persist-desc">
+                迁移方式二选一：<strong>自动迁移</strong>（点击上方「迁移并换成联接」，建议先备份）会移动 Mod 并在原位置建立目录联接；也可以<strong>手动迁移</strong>——自行把实体 Mod 文件夹移动到仓库的对应角色目录，之后在角色一览里逐个启用（启用时自动建立联接）。
+              </p>
+            )}
+          </div>
+        </div>
+      )}
 
       {!isPak && <div className="settings-section">
         <h3 className="settings-section-title">启动设置：{activeGameName}</h3>

@@ -283,7 +283,7 @@ fn roots(repo: &str, active: &str) -> Result<(PathBuf, PathBuf), String> {
 }
 
 #[derive(Debug)]
-enum ActiveSlot {
+pub(crate) enum ActiveSlot {
     Absent,
     JunctionToRepo { canonical_target: PathBuf },
     DanglingJunctionToRepo,
@@ -293,7 +293,7 @@ enum ActiveSlot {
 }
 
 #[cfg(windows)]
-mod junction {
+pub(crate) mod junction {
     use super::*;
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{CloseHandle, ERROR_NOT_A_REPARSE_POINT, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
@@ -312,7 +312,7 @@ mod junction {
         path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
     }
 
-    pub(super) fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    pub(crate) fn strip_verbatim_prefix(path: &Path) -> PathBuf {
         let s = path.to_string_lossy();
         if let Some(rest) = s.strip_prefix(r"\\?\") {
             if !rest.to_ascii_uppercase().starts_with(r"UNC\") {
@@ -336,7 +336,7 @@ mod junction {
     }
 
     /// 检查目录所在卷是否支持 NTFS/ReFS 重解析点（目录联接）。
-    pub(super) fn ensure_ntfs_volume(path: &Path) -> Result<(), String> {
+    pub(crate) fn ensure_ntfs_volume(path: &Path) -> Result<(), String> {
         let existing = path.ancestors().find(|p| p.exists()).ok_or("无法定位目标磁盘路径")?;
         let wide = encode_utf16_nul(existing);
         let mut vol_buf = vec![0u16; 512];
@@ -379,7 +379,7 @@ mod junction {
     }
 
     /// 创建无需管理员权限的 NTFS 目录联接 (`link_path` -> `target_dir`)。
-    pub(super) fn create_junction(link_path: &Path, target_dir: &Path) -> Result<(), String> {
+    pub(crate) fn create_junction(link_path: &Path, target_dir: &Path) -> Result<(), String> {
         let target_meta = fs::symlink_metadata(target_dir).map_err(|e| format!("读取仓库 Mod 目录失败: {e}"))?;
         if !target_meta.is_dir() || is_link(&target_meta) {
             return Err("仓库 Mod 目录无效或包含重解析点".into());
@@ -536,14 +536,14 @@ mod junction {
     }
 
     /// 读取目录联接的原始目标路径（已去掉 `\??\` 前缀）；不是挂载点联接时返回 None。
-    pub(super) fn read_junction_target(link_path: &Path) -> Result<Option<String>, String> {
+    pub(crate) fn read_junction_target(link_path: &Path) -> Result<Option<String>, String> {
         match read_reparse_point(link_path)? {
             Some((tag, target)) if tag == IO_REPARSE_TAG_MOUNT_POINT && !target.is_empty() => Ok(Some(target)),
             _ => Ok(None),
         }
     }
 
-    pub(super) fn inspect_active_slot(slot_path: &Path, repo_root: &Path) -> Result<ActiveSlot, String> {
+    pub(crate) fn inspect_active_slot(slot_path: &Path, repo_root: &Path) -> Result<ActiveSlot, String> {
         let meta = match fs::symlink_metadata(slot_path) {
             Ok(meta) => meta,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ActiveSlot::Absent),
@@ -585,7 +585,7 @@ mod junction {
         }
     }
 
-    pub(super) fn remove_junction(link_path: &Path, repo_root: &Path) -> Result<(), String> {
+    pub(crate) fn remove_junction(link_path: &Path, repo_root: &Path) -> Result<(), String> {
         match inspect_active_slot(link_path, repo_root)? {
             ActiveSlot::Absent => Ok(()),
             ActiveSlot::JunctionToRepo { .. } | ActiveSlot::DanglingJunctionToRepo => {
@@ -599,13 +599,13 @@ mod junction {
 }
 
 #[cfg(not(windows))]
-mod junction {
+pub(crate) mod junction {
     use super::*;
-    pub(super) fn ensure_ntfs_volume(_path: &Path) -> Result<(), String> { Err("仅 Windows 支持 NTFS 目录联接".into()) }
-    pub(super) fn create_junction(_link_path: &Path, _target_dir: &Path) -> Result<(), String> { Err("仅 Windows 支持 NTFS 目录联接".into()) }
-    pub(super) fn read_junction_target(_link_path: &Path) -> Result<Option<String>, String> { Ok(None) }
-    pub(super) fn inspect_active_slot(_slot_path: &Path, _repo_root: &Path) -> Result<ActiveSlot, String> { Err("仅 Windows 支持 NTFS 目录联接".into()) }
-    pub(super) fn remove_junction(_link_path: &Path, _repo_root: &Path) -> Result<(), String> { Err("仅 Windows 支持 NTFS 目录联接".into()) }
+    pub(crate) fn ensure_ntfs_volume(_path: &Path) -> Result<(), String> { Err("仅 Windows 支持 NTFS 目录联接".into()) }
+    pub(crate) fn create_junction(_link_path: &Path, _target_dir: &Path) -> Result<(), String> { Err("仅 Windows 支持 NTFS 目录联接".into()) }
+    pub(crate) fn read_junction_target(_link_path: &Path) -> Result<Option<String>, String> { Ok(None) }
+    pub(crate) fn inspect_active_slot(_slot_path: &Path, _repo_root: &Path) -> Result<ActiveSlot, String> { Err("仅 Windows 支持 NTFS 目录联接".into()) }
+    pub(crate) fn remove_junction(_link_path: &Path, _repo_root: &Path) -> Result<(), String> { Err("仅 Windows 支持 NTFS 目录联接".into()) }
 }
 
 fn cleanup_empty_active_char_dir(active_root: &Path, character: &str) {

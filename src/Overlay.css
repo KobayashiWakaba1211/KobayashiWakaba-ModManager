@@ -284,3 +284,24 @@ body { background: var(--ov-page-bg, #ffeef5); }
 .overlay ::-webkit-scrollbar { width: 8px; height: 8px; }
 .overlay ::-webkit-scrollbar-thumb { background: var(--ov-scroll-thumb); border-radius: 999px; }
 .overlay ::-webkit-scrollbar-track { background: transparent; }
+
+/* ===== EFF / XXMI 加载器标签 ===== */
+.overlay-loader-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  margin-right: 5px;
+  border-radius: 999px;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.4px;
+  flex-shrink: 0;
+}
+.overlay-loader-tag.xxmi { background: rgba(255, 143, 163, 0.24); color: var(--ov-accent-strong, #d64980); }
+.overlay-loader-tag.eff { background: rgba(59, 130, 246, 0.28); color: #93c5fd; }
+
+.overlay-card.eff .overlay-card-name,
+.overlay-row.eff .overlay-row-name { display: inline-flex; align-items: center; gap: 2px; min-width: 0; }
+
+.dark .overlay-loader-tag.xxmi { background: rgba(255, 143, 163, 0.2); color: #ffb3c8; }
+.dark .overlay-loader-tag.eff { background: rgba(59, 130, 246, 0.24); color: #93c5fd; }

@@ -1,6 +1,7 @@
 mod characters;
 mod character_match;
 mod config;
+mod eff;
 mod gallery;
 mod hotkeys;
 mod image_preview;
@@ -69,6 +70,9 @@ fn new_game(id: String, name: String, kind: &str) -> Game {
         giml_path: String::new(),
         launch_mode: String::new(),
         launch_args: String::new(),
+        eff_repo: String::new(),
+        eff_active: String::new(),
+        eff_setup_ignored: false,
     }
 }
 
@@ -384,11 +388,17 @@ fn set_mods_path(path: String, app: tauri::AppHandle) -> Result<(), String> {
 async fn scan() -> Result<Vec<CharacterGroup>, String> {
     tauri::async_runtime::spawn_blocking(|| {
         let cfg = load_config();
-        let path = active_game(&cfg).map(|g| g.mods_path.clone()).unwrap_or_default();
+        let Some(game) = active_game(&cfg) else {
+            return Err("尚未配置 Mods 目录".into());
+        };
+        let path = game.mods_path.clone();
         if path.is_empty() {
             return Err("尚未配置 Mods 目录".into());
         }
-        scan_mods(&path)
+        let mut groups = scan_mods(&path)?;
+        // 终末地：把 EFF 仓库中的 Mod 一并合入角色列表（带 loader 字段区分）
+        eff::merge_into(&mut groups, game);
+        Ok(groups)
     })
     .await
     .map_err(|e| format!("扫描任务失败: {e}"))?
@@ -498,7 +508,12 @@ fn set_download_dir(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn toggle_mod(character: String, mod_name: String, enabled: bool) -> Result<(), String> {
+fn toggle_mod(character: String, mod_name: String, enabled: bool, loader: Option<String>) -> Result<(), String> {
+    if loader.as_deref() == Some("eff") {
+        let cfg = load_config();
+        let game = active_game(&cfg).ok_or("未配置游戏")?;
+        return eff::toggle(game, &character, &mod_name, enabled);
+    }
     let cfg = load_config();
     let path = active_game(&cfg).map(|g| g.mods_path.clone()).unwrap_or_default();
     toggle::set_mod_enabled(&path, &character, &mod_name, enabled)
@@ -1655,7 +1670,12 @@ fn rename_section(id: String, name: String) -> Result<(), String> {
 /// 互斥启用：启用目标 mod，并自动禁用**同一分区内**其他已启用的 mod（单选模式）
 /// 不同分区的 mod 可以同时启用。
 #[tauri::command]
-fn enable_mod_exclusive(character: String, mod_name: String) -> Result<Vec<String>, String> {
+fn enable_mod_exclusive(character: String, mod_name: String, loader: Option<String>) -> Result<Vec<String>, String> {
+    if loader.as_deref() == Some("eff") {
+        let cfg = load_config();
+        let game = active_game(&cfg).ok_or("未配置游戏")?;
+        return eff::toggle_exclusive(game, &character, &mod_name);
+    }
     let cfg = load_config();
     let path = active_game(&cfg).map(|g| g.mods_path.clone()).unwrap_or_default();
     if path.is_empty() {
@@ -1832,6 +1852,126 @@ fn save_mod_cover(
 
 const MAIN_WINDOW_TITLE: &str = "小林若葉Manager";
 
+// ===== EFF（终末地第二加载器）管理命令 =====
+
+fn eff_game<'a>(cfg: &'a AppConfig, id: &str) -> Result<&'a Game, String> {
+    let game = cfg.games.iter().find(|g| g.id == id).ok_or_else(|| format!("游戏不存在: {id}"))?;
+    if !eff::supports(game) {
+        return Err("当前游戏不支持 EFF 管理".into());
+    }
+    Ok(game)
+}
+
+fn eff_game_mut<'a>(cfg: &'a mut AppConfig, id: &str) -> Result<&'a mut Game, String> {
+    let game = cfg.games.iter_mut().find(|g| g.id == id).ok_or_else(|| format!("游戏不存在: {id}"))?;
+    if !eff::supports(game) {
+        return Err("当前游戏不支持 EFF 管理".into());
+    }
+    Ok(game)
+}
+
+#[tauri::command]
+fn eff_get_state(id: String) -> Result<eff::EffState, String> {
+    let cfg = load_config();
+    let game = cfg.games.iter().find(|g| g.id == id).ok_or_else(|| format!("游戏不存在: {id}"))?;
+    Ok(eff::state(game))
+}
+
+#[tauri::command]
+fn eff_set_repo(id: String, repo: String) -> Result<eff::EffState, String> {
+    let mut cfg = load_config();
+    let game = eff_game_mut(&mut cfg, &id)?;
+    eff::set_repo(game, &repo)?;
+    let state = eff::state(game);
+    save_config(&cfg)?;
+    Ok(state)
+}
+
+#[tauri::command]
+fn eff_set_active(id: String, active: String) -> Result<eff::EffState, String> {
+    let mut cfg = load_config();
+    let game = eff_game_mut(&mut cfg, &id)?;
+    eff::set_active(game, &active)?;
+    let state = eff::state(game);
+    save_config(&cfg)?;
+    Ok(state)
+}
+
+#[tauri::command]
+fn eff_ignore_setup(id: String) -> Result<eff::EffState, String> {
+    let mut cfg = load_config();
+    let game = eff_game_mut(&mut cfg, &id)?;
+    game.eff_setup_ignored = true;
+    let state = eff::state(game);
+    save_config(&cfg)?;
+    Ok(state)
+}
+
+#[tauri::command]
+fn eff_enable_junctions(id: String) -> Result<eff::EffState, String> {
+    let cfg = load_config();
+    let game = eff_game(&cfg, &id)?;
+    eff::enable_junctions(game)?;
+    Ok(eff::state(game))
+}
+
+#[tauri::command]
+fn eff_toggle(id: String, character: String, name: String, enabled: bool) -> Result<(), String> {
+    let cfg = load_config();
+    let game = eff_game(&cfg, &id)?;
+    eff::toggle(game, &character, &name, enabled)
+}
+
+#[tauri::command]
+async fn eff_migrate(id: String) -> Result<eff::EffMigrateResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config();
+        let game = eff_game(&cfg, &id)?;
+        eff::migrate(game)
+    })
+    .await
+    .map_err(|e| format!("迁移任务失败: {e}"))?
+}
+
+#[tauri::command]
+async fn eff_analyze_import(path: String) -> Result<eff::EffImportAnalysis, String> {
+    tauri::async_runtime::spawn_blocking(move || eff::analyze_import(&path))
+        .await
+        .map_err(|e| format!("分析导入项失败: {e}"))?
+}
+
+#[tauri::command]
+async fn eff_import(id: String, path: String, character: String, name: String) -> Result<eff::EffImportResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config();
+        let game = eff_game(&cfg, &id)?;
+        eff::import(game, &path, &character, &name)
+    })
+    .await
+    .map_err(|e| format!("导入任务失败: {e}"))?
+}
+
+#[tauri::command]
+fn eff_open_folder(id: String, character: String, name: String) -> Result<(), String> {
+    let cfg = load_config();
+    let game = eff_game(&cfg, &id)?;
+    eff::open_folder(game, &character, &name)
+}
+
+#[tauri::command]
+async fn eff_open_image(
+    app: tauri::AppHandle,
+    id: String,
+    character: String,
+    name: String,
+    cover: String,
+    title: String,
+) -> Result<(), String> {
+    let cfg = load_config();
+    let game = eff_game(&cfg, &id)?.clone();
+    eff::open_image(app, &game, &character, &name, &cover, &title).await
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // 单实例：重复启动时在创建窗口前拦下，弹系统提示并退出。
@@ -1930,6 +2070,18 @@ pub fn run() {
             pak::pak_open_image,
             pak::pak_save_cover,
             pak_guess_character,
+            eff_get_state,
+            eff_set_repo,
+            eff_set_active,
+            eff_ignore_setup,
+            eff_enable_junctions,
+            eff_toggle,
+            eff_migrate,
+            eff_analyze_import,
+            eff_import,
+            eff_open_folder,
+            eff_open_image,
+            eff::eff_open_notes,
             overlay::open_overlay,
             overlay::hide_overlay,
             overlay::notify_overlay_state_changed,

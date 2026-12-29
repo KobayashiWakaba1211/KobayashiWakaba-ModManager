@@ -4,7 +4,7 @@ import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { BUILTIN_COVERS } from "./builtinCovers";
 import "./Overlay.css";
 
-type Mod = { name: string; character: string; enabled: boolean; rel_path: string; cover: string; folder_name: string; modified: number };
+type Mod = { name: string; character: string; enabled: boolean; rel_path: string; cover: string; folder_name: string; modified: number; conflict?: boolean; loader?: "xxmi" | "eff"; base_path?: string | null; suspect?: string | null };
 type Group = { name: string; cover: string; mods: Mod[]; enabled_count: number; total_count: number };
 
 /** 两次刷新之间的最小间隔（ms）：合并事件风暴，避免高频全量扫描 */
@@ -308,10 +308,24 @@ export default function Overlay() {
   );
 
   function modCoverSrc(mod: Mod) {
-    if (mod.cover && path) {
-      return convertFileSrc(`${path}/${mod.character}/${mod.folder_name}/${mod.cover}`.replace(/\\/g, "/"));
+    const base = mod.base_path || path;
+    if (mod.cover && base) {
+      return convertFileSrc(`${base}/${mod.character}/${mod.folder_name}/${mod.cover}`.replace(/\\/g, "/"));
     }
     return "";
+  }
+
+  /** 启用前的跨加载器冲突提醒（只提醒，不阻止用户继续） */
+  function confirmCrossLoader(mod: Mod, nextEnabled: boolean): boolean {
+    if (!nextEnabled || gameId !== "endfield") return true;
+    const loader = mod.loader || "xxmi";
+    const otherLoader = loader === "eff" ? "xxmi" : "eff";
+    const others = (group?.mods || []).filter((x) => (x.loader || "xxmi") === otherLoader && x.enabled);
+    if (others.length === 0) return true;
+    const otherLabel = otherLoader === "eff" ? "EFF" : "XXMI";
+    return window.confirm(
+      `角色「${mod.character}」已启用 ${otherLabel} 的 Mod：\n${others.map((x) => x.name).join("、")}\n\n同一角色同时启用 XXMI 与 EFF 的 Mod 可能导致游戏崩溃。\n是否仍然启用「${mod.name}」？`,
+    );
   }
 
   /** 角色头像：本地封面 → 内置封面 → 首字 */
@@ -427,15 +441,17 @@ export default function Overlay() {
             const isPinned = pinned.includes(mod.rel_path);
             const src = modCoverSrc(mod);
             return (
-              <div key={mod.rel_path} className={`overlay-card ${mod.enabled ? "on" : ""}`}>
-                <button className={`overlay-card-pin ${isPinned ? "pinned" : ""}`} title={isPinned ? "取消置顶" : "置顶该 Mod"}
-                  disabled={busy}
-                  onClick={() => void runAction(async () => {
-                    if (await invoke<string>("get_active_game_id") !== gameId) throw new Error("当前游戏已变化，请刷新后重试");
-                    return invoke("toggle_mod_pin", { character: mod.character, modName: mod.name });
-                  }, "置顶")}>
-                  📌
-                </button>
+              <div key={mod.rel_path} className={`overlay-card ${mod.enabled ? "on" : ""} ${mod.loader === "eff" ? "eff" : ""}`}>
+                {(mod.loader || "xxmi") !== "eff" && (
+                  <button className={`overlay-card-pin ${isPinned ? "pinned" : ""}`} title={isPinned ? "取消置顶" : "置顶该 Mod"}
+                    disabled={busy}
+                    onClick={() => void runAction(async () => {
+                      if (await invoke<string>("get_active_game_id") !== gameId) throw new Error("当前游戏已变化，请刷新后重试");
+                      return invoke("toggle_mod_pin", { character: mod.character, modName: mod.name });
+                    }, "置顶")}>
+                    📌
+                  </button>
+                )}
                 <div
                   className={`overlay-card-img ${mod.cover ? "has-cover" : ""}`}
                   title={mod.cover ? "双击悬浮查看原图" : undefined}
@@ -443,6 +459,16 @@ export default function Overlay() {
                     if (!mod.cover) return;
                     e.preventDefault();
                     e.stopPropagation();
+                    if (mod.loader === "eff") {
+                      void invoke("eff_open_image", {
+                        id: "endfield",
+                        character: mod.character,
+                        name: mod.folder_name,
+                        cover: mod.cover,
+                        title: mod.name,
+                      }).catch((err) => setError(`打开图片失败：${String(err)}`));
+                      return;
+                    }
                     void invoke("open_mod_image", {
                       character: mod.character,
                       folderName: mod.folder_name,
@@ -454,14 +480,18 @@ export default function Overlay() {
                   {src ? <img src={src} alt="" draggable={false} onError={(e) => { e.currentTarget.style.display = "none"; }} /> : <span className="pkg">📦</span>}
                 </div>
                 <div className="overlay-card-bottom">
-                  <span className="overlay-card-name" title={mod.name}>{mod.name}</span>
+                  <span className="overlay-card-name" title={mod.name}>
+                    <span className={`overlay-loader-tag ${mod.loader === "eff" ? "eff" : "xxmi"}`}>{mod.loader === "eff" ? "EFF" : "XXMI"}</span>
+                    {mod.name}
+                  </span>
                   <button className={`overlay-switch ${mod.enabled ? "on" : ""}`} role="switch" aria-checked={mod.enabled}
                     aria-label={`${mod.enabled ? "停用" : "启用"} ${mod.name}`} disabled={busy}
                     onClick={() => void runAction(async () => {
                       if (await invoke<string>("get_active_game_id") !== gameId) throw new Error("当前游戏已变化，请刷新后重试");
-                      return singleMode && !mod.enabled
-                        ? invoke("enable_mod_exclusive", { character: mod.character, modName: mod.name })
-                        : invoke("toggle_mod", { character: mod.character, modName: mod.name, enabled: !mod.enabled });
+                      if (!confirmCrossLoader(mod, !mod.enabled)) return;
+                      return (mod.loader || "xxmi") === "eff" && singleMode && !mod.enabled
+                        ? invoke("enable_mod_exclusive", { character: mod.character, modName: mod.name, loader: "eff" })
+                        : invoke("toggle_mod", { character: mod.character, modName: mod.name, enabled: !mod.enabled, loader: mod.loader || "xxmi" });
                     }, "切换 Mod")}>
                     <span />
                   </button>
@@ -475,16 +505,20 @@ export default function Overlay() {
       ) : (
         <div className="overlay-list" ref={listRef}>
           {sortedMods.map((mod) => (
-            <div key={mod.rel_path} className={`overlay-row ${mod.enabled ? "on" : ""}`}>
+            <div key={mod.rel_path} className={`overlay-row ${mod.enabled ? "on" : ""} ${mod.loader === "eff" ? "eff" : ""}`}>
               {pinned.includes(mod.rel_path) && <span className="row-pin" title="已置顶">📌</span>}
-              <span className="overlay-row-name" title={mod.name}>{mod.name}</span>
+              <span className="overlay-row-name" title={mod.name}>
+                <span className={`overlay-loader-tag ${mod.loader === "eff" ? "eff" : "xxmi"}`}>{mod.loader === "eff" ? "EFF" : "XXMI"}</span>
+                {mod.name}
+              </span>
               <button className={`overlay-switch ${mod.enabled ? "on" : ""}`} role="switch" aria-checked={mod.enabled}
                 aria-label={`${mod.enabled ? "停用" : "启用"} ${mod.name}`} disabled={busy}
                 onClick={() => void runAction(async () => {
                   if (await invoke<string>("get_active_game_id") !== gameId) throw new Error("当前游戏已变化，请刷新后重试");
-                  return singleMode && !mod.enabled
-                    ? invoke("enable_mod_exclusive", { character: mod.character, modName: mod.name })
-                    : invoke("toggle_mod", { character: mod.character, modName: mod.name, enabled: !mod.enabled });
+                  if (!confirmCrossLoader(mod, !mod.enabled)) return;
+                  return (mod.loader || "xxmi") === "eff" && singleMode && !mod.enabled
+                    ? invoke("enable_mod_exclusive", { character: mod.character, modName: mod.name, loader: "eff" })
+                    : invoke("toggle_mod", { character: mod.character, modName: mod.name, enabled: !mod.enabled, loader: mod.loader || "xxmi" });
                 }, "切换 Mod")}>
                 <span />
               </button>

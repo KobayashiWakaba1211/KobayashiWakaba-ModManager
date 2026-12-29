@@ -3,6 +3,7 @@ import ReactDOM from "react-dom/client";
 import App from "./App";
 import Overlay from "./Overlay";
 import ImagePreview from "./ImagePreview";
+import EffNotes from "./EffNotes";
 import "./App.css";
 
 class ErrorBoundary extends React.Component<
@@ -67,7 +68,13 @@ const windowKind = new URLSearchParams(window.location.search).get("window");
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
     <ErrorBoundary>
-      {windowKind === "overlay" ? <Overlay /> : windowKind === "image-preview" ? <ImagePreview /> : <App />}
+      {windowKind === "overlay"
+        ? <Overlay />
+        : windowKind === "image-preview"
+          ? <ImagePreview />
+          : windowKind === "eff-notes"
+            ? <EffNotes />
+            : <App />}
     </ErrorBoundary>
   </React.StrictMode>,
 );

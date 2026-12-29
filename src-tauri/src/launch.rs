@@ -108,7 +108,7 @@ fn default_launcher() -> Option<PathBuf> {
 
 /// 读 XXMI Launcher Config.json，取某个导入器的 game_folder / launcher_folder
 /// 返回 (game_folder, launcher_folder)
-fn read_xxmi_game_folder(importer: &str) -> Option<(String, String)> {
+pub(crate) fn read_xxmi_game_folder(importer: &str) -> Option<(String, String)> {
     let base = std::env::var_os("APPDATA").map(PathBuf::from)?;
     let cfg = base.join("XXMI Launcher").join("XXMI Launcher Config.json");
     let raw = fs::read_to_string(cfg).ok()?;

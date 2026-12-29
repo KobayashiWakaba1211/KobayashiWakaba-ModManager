@@ -1,0 +1,185 @@
+/* 终末地 EFF 模组必看说明窗（跟随管理器深浅主题变量，变量定义在 App.css） */
+
+.eff-notes {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  background: var(--bg);
+  color: var(--text);
+}
+
+.eff-notes-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elevated);
+}
+.eff-notes-logo { font-size: 26px; }
+.eff-notes-head h2 { margin: 0; font-size: 17px; }
+.eff-notes-head p { margin: 2px 0 0; font-size: 12px; color: var(--text-dim); }
+.eff-notes-close {
+  margin-left: auto;
+  width: 30px;
+  height: 30px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 14px;
+  cursor: pointer;
+}
+.eff-notes-close:hover { color: var(--text); border-color: var(--accent); }
+
+.eff-notes-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 16px 20px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.eff-notes-risk {
+  padding: 10px 14px;
+  border: 1px solid rgba(251, 191, 36, 0.45);
+  border-radius: 10px;
+  background: rgba(251, 191, 36, 0.1);
+  font-size: 12.5px;
+  line-height: 1.7;
+  color: var(--text);
+}
+
+.eff-notes-body section {
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-elevated);
+}
+.eff-notes-body h3 {
+  margin: 0 0 6px;
+  font-size: 13.5px;
+  color: var(--accent-strong, #d64980);
+}
+.eff-notes-body p {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.75;
+  color: var(--text);
+}
+.eff-notes-body ul {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 12.5px;
+  line-height: 1.75;
+}
+.eff-notes-body li { margin: 2px 0; }
+.eff-notes-body code {
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+.eff-notes-body strong { color: var(--text); }
+
+.eff-notes-foot {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 18px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-elevated);
+}
+.eff-notes-foot span {
+  flex: 1;
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--text-dim);
+}
+.eff-notes-ok {
+  padding: 7px 18px;
+  border: none;
+  border-radius: 999px;
+  background: var(--accent-grad);
+  color: #fff;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.eff-notes-ok:hover { filter: brightness(1.06); }
+
+.eff-notes-error {
+  margin: 0 18px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 92, 92, 0.45);
+  background: rgba(255, 92, 92, 0.12);
+  color: #ff8f8f;
+  font-size: 12px;
+}
+
+.eff-notes-dismiss {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  font-size: 11.5px;
+  color: var(--text-dim);
+  cursor: pointer;
+  user-select: none;
+}
+.eff-notes-dismiss:hover { color: var(--text); }
+.eff-notes-dismiss input { accent-color: var(--accent); cursor: pointer; }
+.eff-notes-foot-hint {
+  flex: 1;
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--text-dim);
+  text-align: right;
+}
+
+/* EFF 官方模组管理器（必装）推荐卡 */
+.eff-notes-tool {
+  padding: 12px 14px;
+  border: 1px solid rgba(59, 130, 246, 0.5);
+  border-left: 3px solid #3b82f6;
+  border-radius: 10px;
+  background: rgba(59, 130, 246, 0.12);
+}
+.eff-notes-tool-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+}
+.eff-notes-tool-badge {
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: linear-gradient(135deg, #2563eb 0%, #3b82f6 100%);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+}
+.eff-notes-tool p {
+  margin: 6px 0 8px;
+  font-size: 12.5px;
+  line-height: 1.7;
+  color: var(--text);
+}
+.eff-notes-tool-btn {
+  padding: 6px 16px;
+  border: 1px solid rgba(96, 165, 250, 0.6);
+  border-radius: 8px;
+  background: transparent;
+  color: #7cb1ff;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.eff-notes-tool-btn:hover {
+  background: rgba(59, 130, 246, 0.18);
+  border-color: #60a5fa;
+}
