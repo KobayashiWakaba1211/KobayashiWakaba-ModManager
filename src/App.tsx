@@ -3673,6 +3673,7 @@ function CharacterDetailView({
       }
       setMoving(null);
       setMoveTarget("");
+      setSelectedKey("");
       onRefresh();
     } catch (e) {
       setError(String(e));
@@ -3702,21 +3703,22 @@ function CharacterDetailView({
 
   // 快捷键随选中 mod 加载（EFF Mod 由 mod.ini 控制，不解析）
   useEffect(() => {
-    if (!selectedKey || selectedIsEff) {
+    // 刷新/移动后 selectedKey 可能暂时失效（selected 为 undefined），避免解引用
+    if (!selected || !selectedKey || selectedIsEff) {
       setHotkeys(null);
       return;
     }
     let alive = true;
     invoke<ModHotkey[]>("get_mod_hotkeys", {
       character: group.name,
-      modName: selected!.name,
+      modName: selected.name,
     })
       .then((list) => alive && setHotkeys(list))
       .catch(() => alive && setHotkeys([]));
     return () => {
       alive = false;
     };
-  }, [group.name, selectedKey, selectedIsEff, coverBust]);
+  }, [group.name, selectedKey, selectedIsEff, selected, coverBust]);
 
   // 快捷键捕获：编辑模式下拦截键盘输入（QAQM 同款映射）
   useEffect(() => {
