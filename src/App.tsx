@@ -6556,7 +6556,7 @@ function AboutView() {
   const REPO_URL = "https://github.com/KobayashiWakaba1211/KobayashiWakaba-ModManager";
   // 版本号从运行时读取（tauri.conf.json 的 version），避免手动同步遗漏；
   // 读取失败时回退到打包时的常量（tauri build 会注入 TAURI_ENV_* ？不可靠，故再留一份手写兜底）
-  const FALLBACK_VERSION = "0.6.0";
+  const FALLBACK_VERSION = "0.6.1";
   const [appVersion, setAppVersion] = useState(FALLBACK_VERSION);
 
   // 完整许可清单：悬浮预览 + 点击打开 txt
@@ -6764,7 +6764,29 @@ function AboutView() {
           <h3 className="settings-section-title">更新日志</h3>
           <div className="about-card">
             <p className="about-text">
-              <strong>本次更新（终末地 EFF 加载器支持）</strong>
+              <strong>v0.6.1（EFF 模组管理补全）</strong>
+            </p>
+            <ul className="about-list">
+              <li>
+                EFF Mod 支持<strong>自定义缩略图</strong>：拖入或 Ctrl+V 粘贴图片即可设置（存为仓库内
+                <code> _cover.png</code>），优先于 Mod 自带预览图，体验与 XXMI 一致；
+              </li>
+              <li>
+                EFF Mod 支持<strong>跨角色迁移</strong>（列表 ⇄）：装错角色可一键纠正，目标角色文件夹不存在时自动创建，
+                移空后清理源文件夹；已启用的 Mod 自动重建目录联接，游戏运行时会提示先关闭游戏；
+              </li>
+              <li>
+                EFF Mod 支持<strong>删除</strong>（列表 ✕ / 详情「🗑 删除」）：移入回收站可恢复，已启用时先移除目录联接，
+                备注与置顶等记录同步清理；
+              </li>
+              <li>
+                修复移动 Mod 后偶发界面渲染错误，删除成功/失败提示改为底部 Toast 显示。
+              </li>
+            </ul>
+          </div>
+          <div className="about-card">
+            <p className="about-text">
+              <strong>v0.6.0（终末地 EFF 加载器支持）</strong>
             </p>
             <ul className="about-list">
               <li>
