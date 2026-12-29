@@ -4028,11 +4028,11 @@ function CharacterDetailView({
           folderName: target.folder_name,
         });
       }
-      setSaveMsg(`「${target.name}」已移到回收站`);
+      setMsg(`「${target.name}」已移到回收站`);
       if (selectedKey === target.rel_path) setSelectedKey("");
       onRefresh();
     } catch (e) {
-      setSaveMsg(`删除失败：${String(e)}`);
+      setError(`删除失败：${String(e)}`);
     }
   }
 
