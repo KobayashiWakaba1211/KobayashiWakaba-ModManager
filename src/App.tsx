@@ -4016,10 +4016,18 @@ function CharacterDetailView({
     const target = deleting;
     setDeleting(null);
     try {
-      await invoke("delete_mod", {
-        character: group.name,
-        folderName: target.folder_name,
-      });
+      if (target.loader === "eff") {
+        await invoke("eff_delete_mod", {
+          id: "endfield",
+          character: target.character,
+          name: target.folder_name,
+        });
+      } else {
+        await invoke("delete_mod", {
+          character: group.name,
+          folderName: target.folder_name,
+        });
+      }
       setSaveMsg(`「${target.name}」已移到回收站`);
       if (selectedKey === target.rel_path) setSelectedKey("");
       onRefresh();
@@ -4369,18 +4377,16 @@ function CharacterDetailView({
                 >
                   ⇄
                 </button>
-                {m.loader !== "eff" && (
-                  <button
-                    className="row-delete"
-                    title="删除此 Mod（移到回收站）"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setDeleting(m);
-                    }}
-                  >
-                    ✕
-                  </button>
-                )}
+                <button
+                  className="row-delete"
+                  title="删除此 Mod（移到回收站）"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setDeleting(m);
+                  }}
+                >
+                  ✕
+                </button>
               </div>
             ))}
 
@@ -4751,17 +4757,26 @@ function CharacterDetailView({
             {/* 操作按钮行（QAQM 式） */}
             <div className="panel-actions">
               {selectedIsEff ? (
-                <button
-                  className="panel-btn"
-                  onClick={() => {
-                    void invoke("eff_open_folder", { id: "endfield", character: selected.character, name: selected.folder_name })
-                      .then(() => setSaveMsg(""))
-                      .catch((err) => setSaveMsg(`打开失败：${String(err)}`));
-                  }}
-                  title="在资源管理器中打开 EFF 仓库里的 Mod 文件夹"
-                >
-                  📁 仓库文件夹
-                </button>
+                <>
+                  <button
+                    className="panel-btn"
+                    onClick={() => {
+                      void invoke("eff_open_folder", { id: "endfield", character: selected.character, name: selected.folder_name })
+                        .then(() => setSaveMsg(""))
+                        .catch((err) => setSaveMsg(`打开失败：${String(err)}`));
+                    }}
+                    title="在资源管理器中打开 EFF 仓库里的 Mod 文件夹"
+                  >
+                    📁 仓库文件夹
+                  </button>
+                  <button
+                    className="panel-btn delete"
+                    onClick={() => setDeleting(selected)}
+                    title="删除此 Mod（移到回收站）"
+                  >
+                    🗑 删除
+                  </button>
+                </>
               ) : (
                 <>
                   <button
@@ -4848,6 +4863,9 @@ function CharacterDetailView({
             </p>
             {deleting.enabled && (
               <p className="confirm-warn">此模组当前处于启用状态</p>
+            )}
+            {deleting.loader === "eff" && (
+              <p className="hint">将从 EFF 仓库移入回收站；若已启用，会先移除生效目录中的目录联接。</p>
             )}
             <div className="confirm-actions">
               <button className="confirm-primary" onClick={handleConfirmDelete}>

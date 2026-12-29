@@ -1966,6 +1966,28 @@ fn eff_move_mod(
     Ok(())
 }
 
+/// 删除 EFF Mod（移入回收站），并清理备注/置顶/分区/市场来源记录
+#[tauri::command]
+fn eff_delete_mod(id: String, character: String, name: String) -> Result<(), String> {
+    let cfg = load_config();
+    let game = eff_game(&cfg, &id)?;
+    eff::delete_mod(game, &character, &name)?;
+    let mut cfg = load_config();
+    let key = format!("{character}/{}", clean_name(&name));
+    if let Some(game) = active_game_mut(&mut cfg) {
+        let mut changed = game.mod_sections.remove(&key).is_some();
+        changed |= game.mod_notes.remove(&key).is_some();
+        changed |= game.market_sources.remove(&key).is_some();
+        let before = game.pinned_mods.len();
+        game.pinned_mods.retain(|p| p != &key);
+        changed |= game.pinned_mods.len() != before;
+        if changed {
+            let _ = save_config(&cfg);
+        }
+    }
+    Ok(())
+}
+
 /// 某游戏固化内置角色名（用于 EFF 移动目标列表：仓库里还没有文件夹的角色也可作为目标）
 #[tauri::command]
 fn get_builtin_characters(game_id: String) -> Vec<String> {
@@ -2137,6 +2159,7 @@ pub fn run() {
             eff_enable_junctions,
             eff_toggle,
             eff_move_mod,
+            eff_delete_mod,
             get_builtin_characters,
             eff_migrate,
             eff_analyze_import,

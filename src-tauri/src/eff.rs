@@ -673,6 +673,38 @@ pub fn move_mod(
     Ok(())
 }
 
+/// 删除 EFF 仓库中的 Mod（移入回收站，可恢复）；若已启用则先移除生效目录中的目录联接，
+/// 移空后的角色文件夹会被清理（EFF 仓库只保留有内容的角色文件夹）。
+pub fn delete_mod(game: &Game, character: &str, name: &str) -> Result<(), String> {
+    let repo = game.eff_repo.trim();
+    if repo.is_empty() {
+        return Err("尚未配置 EFF Mod 仓库".into());
+    }
+    validate_segment(character, "角色名")?;
+    validate_segment(name, "Mod 名")?;
+    let repo_root = fs::canonicalize(repo).map_err(|e| format!("无法访问 EFF Mod 仓库: {e}"))?;
+    let target = repo_root.join(character).join(name);
+    let meta = fs::symlink_metadata(&target).map_err(|e| format!("Mod 目录不存在: {e}"))?;
+    if !meta.is_dir() || is_link(&meta) {
+        return Err("EFF Mod 不是普通目录".into());
+    }
+
+    if let Some(slot) = active_dir(game).map(|a| a.join(name)) {
+        match fs::symlink_metadata(&slot) {
+            Ok(m) if is_link(&m) && junction_points_to(&slot, &target) => {
+                fs::remove_dir(&slot).map_err(|e| format!("移除目录联接失败: {e}"))?;
+            }
+            Ok(_) => return Err("生效目录存在同名项，请先处理后再删除".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(format!("读取生效目录失败: {e}")),
+        }
+    }
+
+    trash::delete(&target).map_err(|e| format!("移到回收站失败: {e}"))?;
+    let _ = fs::remove_dir(repo_root.join(character));
+    Ok(())
+}
+
 /// 单选模式（EFF）：仅在同一加载器内互斥
 pub fn toggle_exclusive(game: &Game, character: &str, name: &str) -> Result<Vec<String>, String> {
     let (repo, active) = roots(game)?;
@@ -1485,6 +1517,28 @@ mod tests {
         assert!(move_mod(&game, "祀", mod_name, "米米诺").is_err());
         assert!(src.is_dir());
         assert!(junction_points_to(&active.join(mod_name), &src));
+        Ok(())
+    }
+
+    #[test]
+    fn delete_mod_checks_missing_and_occupied_slot() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let repo = tmp.path().join("eff-repo");
+        let active = tmp.path().join("plugin").join("mods");
+        fs::create_dir_all(&active)?;
+        let mod_name = "To Delete";
+        let src = repo.join("祀").join(mod_name);
+        write_eff_mod(&src, "girl/siyin")?;
+        let game = test_eff_game(&repo, &active);
+
+        assert!(delete_mod(&game, "祀", "Not Exists").is_err());
+        // 生效目录被其它 Mod 的同名联接占用时拒绝删除
+        let other = repo.join("米米诺").join(mod_name);
+        write_eff_mod(&other, "girl/mimino")?;
+        toggle(&game, "米米诺", mod_name, true)?;
+        assert!(delete_mod(&game, "祀", mod_name).is_err());
+        assert!(src.is_dir());
+        assert!(junction_points_to(&active.join(mod_name), &other));
         Ok(())
     }
 }
