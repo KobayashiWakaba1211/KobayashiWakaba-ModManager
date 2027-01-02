@@ -1999,6 +1999,19 @@ async fn check_eff_update(id: String) -> Result<eff_update::EffUpdateInfo, Strin
     eff_update::check(&game).await
 }
 
+/// 一键更新 EFF 加载器：下载最新 dll 包 → 校验版本 → 备份旧文件并替换（保留 eff.ini 与 mods）
+#[tauri::command]
+async fn eff_apply_update(id: String) -> Result<eff_update::EffApplyResult, String> {
+    if endfield_running() {
+        return Err("终末地游戏正在运行：请先关闭游戏后再更新 EFF".into());
+    }
+    let game = {
+        let cfg = load_config();
+        eff_game(&cfg, &id)?.clone()
+    };
+    eff_update::apply_update(&game).await
+}
+
 /// 某游戏固化内置角色名（用于 EFF 移动目标列表：仓库里还没有文件夹的角色也可作为目标）
 #[tauri::command]
 fn get_builtin_characters(game_id: String) -> Vec<String> {
@@ -2179,6 +2192,7 @@ pub fn run() {
             eff_save_cover,
             eff_open_image,
             check_eff_update,
+            eff_apply_update,
             eff::eff_open_notes,
             overlay::open_overlay,
             overlay::hide_overlay,

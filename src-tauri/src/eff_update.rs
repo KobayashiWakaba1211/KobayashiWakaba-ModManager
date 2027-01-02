@@ -11,7 +11,7 @@
 use serde::Serialize;
 use serde_json::Value;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -459,6 +459,356 @@ fn html_to_text(html_encoded: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+// ===== 一键更新（下载 → 校验 → 备份替换 → 失败回滚，保留 eff.ini 与 mods） =====
+
+/// 一键更新的结果（eff_apply_update 命令）
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EffApplyResult {
+    /// 是否真的执行了安装（false = 已是最新版本或文件已一致，无需替换）
+    pub updated: bool,
+    /// 更新后的已安装版本（读取写入后的 eff.dll）
+    pub installed_version: String,
+    /// 最新 Release 版本
+    pub latest_version: String,
+    /// 实际替换的文件（相对游戏根目录展示，如 `plugin\eff.dll`）
+    pub files: Vec<String>,
+    /// 是否保留了原有的 plugin\eff.ini（不覆盖用户配置）
+    pub kept_ini: bool,
+    /// 被替换的旧 eff.dll 的备份路径（空 = 没有创建备份）
+    pub backup: String,
+    /// 给用户看的结果说明
+    pub message: String,
+}
+
+/// 下载的 dll 压缩包体积上限（当前约 4.5MB，留足余量）
+const MAX_UPDATE_ZIP_BYTES: usize = 64 * 1024 * 1024;
+/// 解压后单个文件体积上限（最大为 9MB 的 eff.dll）
+const MAX_UPDATE_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
+/// 被替换旧文件的备份后缀（与文件同目录）
+const UPDATE_BACKUP_SUFFIX: &str = ".emm-backup";
+
+/// 更新包内文件的安装目标
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpdateTarget {
+    /// 解压到 游戏目录\plugin\
+    Plugin,
+    /// 解压到游戏根目录（d3dcompiler_47.dll / vulkan-1.dll 等）
+    GameRoot,
+}
+
+/// 已解压到暂存目录的更新包文件
+#[derive(Debug, Clone)]
+struct StagedFile {
+    /// 目标目录内的文件名（如 eff.dll）
+    rel: String,
+    kind: UpdateTarget,
+    /// 暂存目录中的实际路径
+    path: PathBuf,
+}
+
+/// 判断更新包条目该装到哪：只接受 `plugin/<文件>` 与根目录的 `*.dll`；
+/// 目录条目、`plugin/mods/*`、带 `..` 的可疑路径一律忽略。
+fn classify_update_entry(name: &str) -> Option<(String, UpdateTarget)> {
+    let norm = name.replace('\\', "/");
+    let norm = norm.trim_start_matches("./");
+    if norm.is_empty() || norm.ends_with('/') {
+        return None;
+    }
+    if norm.split('/').any(|seg| seg == ".." || seg == ".") {
+        return None;
+    }
+    if let Some(rest) = norm.strip_prefix("plugin/") {
+        if rest.is_empty() || rest.contains('/') || rest.eq_ignore_ascii_case("mods") {
+            return None;
+        }
+        return Some((rest.to_string(), UpdateTarget::Plugin));
+    }
+    if !norm.contains('/') && norm.to_ascii_lowercase().ends_with(".dll") {
+        return Some((norm.to_string(), UpdateTarget::GameRoot));
+    }
+    None
+}
+
+/// 把更新包解压到暂存目录，返回待安装文件清单；包内必须有 plugin/eff.dll
+fn prepare_update(bytes: &[u8], staging: &Path) -> Result<Vec<StagedFile>, String> {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+        .map_err(|e| format!("EFF 更新包不是有效的 zip 文件: {e}"))?;
+    let mut files = Vec::new();
+    let mut has_dll = false;
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| format!("读取更新包内容失败: {e}"))?;
+        let raw = entry.name().to_string();
+        let Some((rel, kind)) = classify_update_entry(&raw) else {
+            continue;
+        };
+        if entry.size() > MAX_UPDATE_ENTRY_BYTES {
+            return Err(format!("更新包内文件体积异常，已中止更新: {raw}"));
+        }
+        let dir = match kind {
+            UpdateTarget::Plugin => staging.join("plugin"),
+            UpdateTarget::GameRoot => staging.join("root"),
+        };
+        fs::create_dir_all(&dir).map_err(|e| format!("创建更新暂存目录失败: {e}"))?;
+        let dst = dir.join(&rel);
+        let mut out = fs::File::create(&dst).map_err(|e| format!("写出暂存文件失败（{rel}）: {e}"))?;
+        std::io::copy(&mut entry, &mut out).map_err(|e| format!("解压更新包失败（{rel}）: {e}"))?;
+        if kind == UpdateTarget::Plugin && rel.eq_ignore_ascii_case("eff.dll") {
+            has_dll = true;
+        }
+        files.push(StagedFile { rel, kind, path: dst });
+    }
+    if !has_dll {
+        return Err("EFF 更新包内未找到 plugin/eff.dll，已中止更新".into());
+    }
+    Ok(files)
+}
+
+/// 安装结果（文件系统层面）
+#[derive(Debug)]
+struct InstallOutcome {
+    files: Vec<String>,
+    kept_ini: bool,
+    backup: String,
+}
+
+fn sibling_with_suffix(target: &Path, suffix: &str) -> PathBuf {
+    let mut os = target.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+/// 回滚已替换的文件：有备份的从备份拷回，原本不存在的删掉
+fn rollback_replaced(replaced: &[(PathBuf, Option<PathBuf>)]) {
+    for (target, backup) in replaced.iter().rev() {
+        match backup {
+            Some(b) => {
+                let _ = fs::copy(b, target);
+            }
+            None => {
+                let _ = fs::remove_file(target);
+            }
+        }
+    }
+}
+
+/// 把暂存目录里已校验过的更新文件安装到 plugin 目录与游戏根目录：
+/// 1. 与现有内容完全相同的文件跳过；已存在 eff.ini 时保留原有 eff.ini（不覆盖用户配置）
+/// 2. 先把新文件写成同目录的 `*.emm-new` 临时文件，全部就绪后再逐个替换
+/// 3. 被替换的旧文件先备份为 `*.emm-backup`；任一步失败自动回滚并清理临时文件
+fn apply_staged(plugin_dir: &Path, game_root: &Path, staged: &[StagedFile]) -> Result<InstallOutcome, String> {
+    let mut plan: Vec<(&StagedFile, PathBuf, String)> = Vec::new();
+    let mut kept_ini = false;
+    for sf in staged {
+        let (dir, display) = match sf.kind {
+            UpdateTarget::Plugin => (plugin_dir, format!("plugin\\{}", sf.rel)),
+            UpdateTarget::GameRoot => (game_root, sf.rel.clone()),
+        };
+        let target = dir.join(&sf.rel);
+        if sf.kind == UpdateTarget::Plugin
+            && sf.rel.eq_ignore_ascii_case("eff.ini")
+            && target.is_file()
+        {
+            // 官方说明：更新时保留现有 plugin/eff.ini 与 Mods
+            kept_ini = true;
+            continue;
+        }
+        let same = match (fs::read(&target), fs::read(&sf.path)) {
+            (Ok(old), Ok(new)) => old == new,
+            _ => false,
+        };
+        if same {
+            continue;
+        }
+        plan.push((sf, target, display));
+    }
+
+    // 阶段 1：写临时文件
+    let mut temps: Vec<(PathBuf, PathBuf, String)> = Vec::new(); // (temp, target, display)
+    for (sf, target, display) in &plan {
+        let temp = sibling_with_suffix(target, ".emm-new");
+        if let Err(e) = fs::copy(&sf.path, &temp) {
+            for (t, _, _) in &temps {
+                let _ = fs::remove_file(t);
+            }
+            return Err(format!("写入临时文件失败（{display}）: {e}"));
+        }
+        temps.push((temp, target.clone(), display.clone()));
+    }
+
+    // 阶段 2：备份旧文件并替换
+    let mut replaced: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+    let mut backup_display = String::new();
+    for (temp, target, display) in &temps {
+        let mut backup: Option<PathBuf> = None;
+        if target.exists() {
+            let b = sibling_with_suffix(target, UPDATE_BACKUP_SUFFIX);
+            if let Err(e) = fs::copy(target, &b) {
+                rollback_replaced(&replaced);
+                for (t, _, _) in &temps {
+                    let _ = fs::remove_file(t);
+                }
+                return Err(format!("备份旧文件失败（{display}）: {e}"));
+            }
+            if target.parent() == Some(plugin_dir)
+                && target
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("eff.dll"))
+            {
+                backup_display = format!("plugin\\eff.dll{UPDATE_BACKUP_SUFFIX}");
+            }
+            backup = Some(b);
+        }
+        if let Err(e) = fs::rename(temp, target) {
+            rollback_replaced(&replaced);
+            for (t, _, _) in &temps {
+                let _ = fs::remove_file(t);
+            }
+            let hint = match e.raw_os_error() {
+                Some(5) => "（拒绝访问：文件可能仍被游戏或其它进程占用，请先关闭终末地后再试）",
+                Some(32) => "（文件正被其它程序使用，请关闭后重试）",
+                _ => "",
+            };
+            return Err(format!("替换文件失败（{display}）: {e}{hint}"));
+        }
+        replaced.push((target.clone(), backup));
+    }
+
+    Ok(InstallOutcome {
+        files: plan.iter().map(|(_, _, d)| d.clone()).collect(),
+        kept_ini,
+        backup: backup_display,
+    })
+}
+
+/// 一键更新 EFF 加载器到最新 Release：
+/// 1. 查询最新发布；已是最新则直接返回（updated=false）
+/// 2. 下载 dll 压缩包到内存，解压到暂存目录，并校验包内 eff.dll 的版本号必须等于最新版本
+/// 3. 校验通过后才动游戏目录；失败/版本不符时游戏目录保持原样
+/// 4. 保留现有 plugin\eff.ini 与 mods 目录，不覆盖用户配置
+pub async fn apply_update(game: &Game) -> Result<EffApplyResult, String> {
+    let plugin_dir = crate::eff::plugin_dir(game).ok_or_else(|| {
+        "未找到 EFF 的 plugin 目录：请先在「系统设置 → 当前游戏」确认终末地游戏路径，或先安装 EFF".to_string()
+    })?;
+    if !plugin_dir.is_dir() {
+        return Err(format!("EFF 插件目录不存在：{}", plugin_dir.display()));
+    }
+    let game_root = plugin_dir
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| "无法确定终末地游戏根目录（plugin 的上级目录）".to_string())?;
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .connect_timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("创建网络客户端失败: {e}"))?;
+    let latest = fetch_latest(&client).await?;
+    let installed = installed_version(game);
+    let existing_ini = plugin_dir.join("eff.ini").is_file();
+    if !installed.is_empty() && !is_newer(&installed, &latest.version) {
+        return Ok(EffApplyResult {
+            updated: false,
+            installed_version: installed.clone(),
+            latest_version: latest.version.clone(),
+            files: Vec::new(),
+            kept_ini: existing_ini,
+            backup: String::new(),
+            message: format!("EFF 已是最新版本（v{installed}），无需更新"),
+        });
+    }
+
+    let url = latest.download_url.trim();
+    if url.is_empty() || !url.split('?').next().unwrap_or("").to_ascii_lowercase().ends_with(".zip") {
+        return Err("该版本没有可用的 EFF dll 压缩包下载地址，请前往发布页手动下载".to_string());
+    }
+
+    // 下载（限体积，避免异常大包）
+    let resp = client
+        .get(url)
+        .header("User-Agent", USER_AGENT)
+        .send()
+        .await
+        .map_err(|e| format!("下载 EFF 更新包失败: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("下载 EFF 更新包失败（HTTP {}）", resp.status().as_u16()));
+    }
+    if let Some(len) = resp.content_length() {
+        if len as usize > MAX_UPDATE_ZIP_BYTES {
+            return Err(format!(
+                "EFF 更新包体积异常（约 {} MB），已中止更新",
+                len / 1024 / 1024
+            ));
+        }
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("下载 EFF 更新包中断: {e}"))?;
+    if bytes.len() > MAX_UPDATE_ZIP_BYTES {
+        return Err(format!(
+            "EFF 更新包体积异常（约 {} MB），已中止更新",
+            bytes.len() / 1024 / 1024
+        ));
+    }
+
+    // 解压到临时目录并校验版本号（此阶段不触碰游戏目录）
+    let tmp = tempfile::tempdir().map_err(|e| format!("创建更新临时目录失败: {e}"))?;
+    let staged = prepare_update(&bytes, tmp.path())?;
+    let staged_dll = tmp.path().join("plugin").join("eff.dll");
+    let got_version = version_from_dll(&staged_dll)
+        .ok_or_else(|| "无法从更新包的 eff.dll 读取版本号，已中止更新，未修改任何文件".to_string())?;
+    if got_version != latest.version {
+        return Err(format!(
+            "更新包内 eff.dll 的版本（v{got_version}）与最新发布版本（v{}）不一致，已中止更新，未修改任何文件",
+            latest.version
+        ));
+    }
+
+    // 校验通过：安装（保留 eff.ini / mods，备份旧文件，失败回滚）
+    let outcome = apply_staged(&plugin_dir, &game_root, &staged)?;
+    let new_version = installed_version(game);
+    let new_version = if new_version.is_empty() { got_version } else { new_version };
+
+    let updated = !outcome.files.is_empty();
+    let message = if updated {
+        let from = if installed.is_empty() {
+            "原版本未知".to_string()
+        } else {
+            format!("原 v{installed}")
+        };
+        let kept = if outcome.kept_ini {
+            "；已保留现有 eff.ini（目录联接等配置不变）"
+        } else {
+            ""
+        };
+        let backup = if outcome.backup.is_empty() {
+            String::new()
+        } else {
+            format!("；旧 eff.dll 已备份为 {}", outcome.backup)
+        };
+        format!(
+            "EFF 已更新至 v{new_version}（{from}，替换 {} 个文件）{kept}{backup}；重启游戏后生效",
+            outcome.files.len()
+        )
+    } else {
+        format!("EFF 文件已与 v{} 一致，无需替换", latest.version)
+    };
+
+    Ok(EffApplyResult {
+        updated,
+        installed_version: new_version,
+        latest_version: latest.version.clone(),
+        files: outcome.files,
+        kept_ini: outcome.kept_ini,
+        backup: outcome.backup,
+        message,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -508,5 +858,192 @@ mod tests {
         assert_eq!(xml_text(entry, "updated").as_deref().map(|s| &s[..10]), Some("2027-01-01"));
         let notes = html_to_text(&xml_text(entry, "content").unwrap());
         assert_eq!(notes, "EFF v2.0.49 Fix & improve");
+    }
+
+    #[test]
+    fn classify_update_entry_whitelists_plugin_and_root_dlls() {
+        assert_eq!(
+            classify_update_entry("plugin/eff.dll"),
+            Some(("eff.dll".to_string(), UpdateTarget::Plugin))
+        );
+        assert_eq!(
+            classify_update_entry("plugin\\package-protocol.json"),
+            Some(("package-protocol.json".to_string(), UpdateTarget::Plugin))
+        );
+        assert_eq!(
+            classify_update_entry("d3dcompiler_47.dll"),
+            Some(("d3dcompiler_47.dll".to_string(), UpdateTarget::GameRoot))
+        );
+        // 目录条目、mods、可疑路径、工具包与其它文件一律忽略
+        for ignored in [
+            "plugin/mods/",
+            "plugin/",
+            "plugin/mods/x.dll",
+            "plugin/sub/a.dll",
+            "../evil.dll",
+            "plugin/../evil.dll",
+            "EFF_Native_Tools/nativepack/eff_source_index.exe",
+            "readme.txt",
+        ] {
+            assert_eq!(classify_update_entry(ignored), None, "应忽略: {ignored}");
+        }
+    }
+
+    fn build_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        use std::io::Write;
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut buf);
+            for (name, data) in entries {
+                let opts = zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Stored);
+                if name.ends_with('/') {
+                    zw.add_directory(*name, opts).unwrap();
+                } else {
+                    zw.start_file(*name, opts).unwrap();
+                    zw.write_all(data).unwrap();
+                }
+            }
+            zw.finish().unwrap();
+        }
+        buf.into_inner()
+    }
+
+    fn stage_file(dir: &Path, rel: &str, kind: UpdateTarget, content: &[u8]) -> StagedFile {
+        let sub = match kind {
+            UpdateTarget::Plugin => "plugin",
+            UpdateTarget::GameRoot => "root",
+        };
+        let d = dir.join(sub);
+        fs::create_dir_all(&d).unwrap();
+        let path = d.join(rel);
+        fs::write(&path, content).unwrap();
+        StagedFile {
+            rel: rel.to_string(),
+            kind,
+            path,
+        }
+    }
+
+    #[test]
+    fn prepare_update_extracts_only_supported_entries() {
+        let zip_bytes = build_zip(&[
+            ("plugin/eff.dll", b"DLL"),
+            ("plugin/eff.ini", b"INI"),
+            ("plugin/mods/", b""),
+            ("vulkan-1.dll", b"VK"),
+            ("tools/a.dll", b"IGNORED"),
+            ("../evil.dll", b"IGNORED"),
+        ]);
+        let tmp = tempfile::tempdir().unwrap();
+        let staged = prepare_update(&zip_bytes, tmp.path()).unwrap();
+        let names: Vec<(String, UpdateTarget)> = staged.iter().map(|s| (s.rel.clone(), s.kind)).collect();
+        assert_eq!(
+            names,
+            vec![
+                ("eff.dll".to_string(), UpdateTarget::Plugin),
+                ("eff.ini".to_string(), UpdateTarget::Plugin),
+                ("vulkan-1.dll".to_string(), UpdateTarget::GameRoot),
+            ]
+        );
+        assert_eq!(fs::read(tmp.path().join("plugin").join("eff.dll")).unwrap(), b"DLL");
+        assert_eq!(fs::read(tmp.path().join("root").join("vulkan-1.dll")).unwrap(), b"VK");
+        assert!(!tmp.path().join("root").join("a.dll").exists());
+        assert!(!tmp.path().join("evil.dll").exists());
+    }
+
+    #[test]
+    fn prepare_update_rejects_zip_without_eff_dll() {
+        let zip_bytes = build_zip(&[("plugin/eff.ini", b"INI")]);
+        let tmp = tempfile::tempdir().unwrap();
+        let err = prepare_update(&zip_bytes, tmp.path()).unwrap_err();
+        assert!(err.contains("eff.dll"), "err = {err}");
+        let err = prepare_update(b"not a zip", tmp.path()).unwrap_err();
+        assert!(err.contains("zip"), "err = {err}");
+    }
+
+    #[test]
+    fn apply_staged_preserves_ini_skips_same_and_backs_up_replaced() {
+        let game = tempfile::tempdir().unwrap();
+        let game_root = game.path().join("EndField Game");
+        let plugin_dir = game_root.join("plugin");
+        fs::create_dir_all(&plugin_dir).unwrap();
+        fs::write(plugin_dir.join("eff.dll"), b"OLD").unwrap();
+        fs::write(plugin_dir.join("eff.ini"), b"USER=1").unwrap();
+        fs::write(game_root.join("d3dcompiler_47.dll"), b"OLDROOT").unwrap();
+        fs::write(game_root.join("vulkan-1.dll"), b"SAME").unwrap();
+
+        let staging = tempfile::tempdir().unwrap();
+        let staged = vec![
+            stage_file(staging.path(), "eff.dll", UpdateTarget::Plugin, b"NEW"),
+            stage_file(staging.path(), "eff.ini", UpdateTarget::Plugin, b"DEFAULT"),
+            stage_file(staging.path(), "package-protocol.json", UpdateTarget::Plugin, b"PROTO"),
+            stage_file(staging.path(), "d3dcompiler_47.dll", UpdateTarget::GameRoot, b"NEWROOT"),
+            stage_file(staging.path(), "vulkan-1.dll", UpdateTarget::GameRoot, b"SAME"),
+        ];
+
+        let out = apply_staged(&plugin_dir, &game_root, &staged).unwrap();
+        assert_eq!(
+            out.files,
+            vec!["plugin\\eff.dll", "plugin\\package-protocol.json", "d3dcompiler_47.dll"]
+        );
+        assert!(out.kept_ini);
+        assert_eq!(out.backup, "plugin\\eff.dll.emm-backup");
+
+        // 新文件就位，旧文件进备份，eff.ini 保持用户原样，相同文件不重复写也不留备份
+        assert_eq!(fs::read(plugin_dir.join("eff.dll")).unwrap(), b"NEW");
+        assert_eq!(fs::read(plugin_dir.join("eff.dll.emm-backup")).unwrap(), b"OLD");
+        assert_eq!(fs::read(plugin_dir.join("eff.ini")).unwrap(), b"USER=1");
+        assert!(!plugin_dir.join("eff.ini.emm-backup").exists());
+        assert_eq!(fs::read(plugin_dir.join("package-protocol.json")).unwrap(), b"PROTO");
+        assert_eq!(fs::read(game_root.join("d3dcompiler_47.dll")).unwrap(), b"NEWROOT");
+        assert_eq!(fs::read(game_root.join("d3dcompiler_47.dll.emm-backup")).unwrap(), b"OLDROOT");
+        assert_eq!(fs::read(game_root.join("vulkan-1.dll")).unwrap(), b"SAME");
+        assert!(!game_root.join("vulkan-1.dll.emm-backup").exists());
+        // 不残留临时文件
+        assert!(!plugin_dir.join("eff.dll.emm-new").exists());
+        assert!(!game_root.join("d3dcompiler_47.dll.emm-new").exists());
+    }
+
+    #[test]
+    fn apply_staged_installs_ini_when_missing() {
+        let game = tempfile::tempdir().unwrap();
+        let game_root = game.path().join("EndField Game");
+        let plugin_dir = game_root.join("plugin");
+        fs::create_dir_all(&plugin_dir).unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let staged = vec![
+            stage_file(staging.path(), "eff.dll", UpdateTarget::Plugin, b"NEW"),
+            stage_file(staging.path(), "eff.ini", UpdateTarget::Plugin, b"DEFAULT"),
+        ];
+        let out = apply_staged(&plugin_dir, &game_root, &staged).unwrap();
+        assert!(!out.kept_ini);
+        assert_eq!(fs::read(plugin_dir.join("eff.ini")).unwrap(), b"DEFAULT");
+        // 原本不存在、新建的文件没有备份
+        assert!(out.backup.is_empty());
+        assert!(!plugin_dir.join("eff.dll.emm-backup").exists());
+    }
+
+    #[test]
+    fn apply_staged_rolls_back_replaced_files_on_failure() {
+        let game = tempfile::tempdir().unwrap();
+        let game_root = game.path().join("EndField Game");
+        let plugin_dir = game_root.join("plugin");
+        fs::create_dir_all(&plugin_dir).unwrap();
+        fs::write(plugin_dir.join("eff.dll"), b"OLD").unwrap();
+        // 让第二个文件无法备份/替换：用同名目录占位
+        fs::create_dir_all(plugin_dir.join("package-protocol.json")).unwrap();
+
+        let staging = tempfile::tempdir().unwrap();
+        let staged = vec![
+            stage_file(staging.path(), "eff.dll", UpdateTarget::Plugin, b"NEW"),
+            stage_file(staging.path(), "package-protocol.json", UpdateTarget::Plugin, b"PROTO"),
+        ];
+        let err = apply_staged(&plugin_dir, &game_root, &staged).unwrap_err();
+        assert!(err.contains("package-protocol.json"), "err = {err}");
+        // eff.dll 已回滚为旧内容，临时文件已清理
+        assert_eq!(fs::read(plugin_dir.join("eff.dll")).unwrap(), b"OLD");
+        assert!(!plugin_dir.join("eff.dll.emm-new").exists());
+        assert!(!plugin_dir.join("package-protocol.json.emm-new").exists());
     }
 }

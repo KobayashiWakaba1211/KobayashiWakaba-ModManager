@@ -201,6 +201,17 @@ type EffUpdateInfo = {
   notes: string;
 };
 
+/** 一键更新 EFF 加载器的返回结构（eff_apply_update 命令） */
+type EffApplyResult = {
+  updated: boolean;
+  installedVersion: string;
+  latestVersion: string;
+  files: string[];
+  keptIni: boolean;
+  backup: string;
+  message: string;
+};
+
 type EffImportAnalysis = {
   name: string;
   character: string;
@@ -306,6 +317,8 @@ function App() {
   const effUpdateChecked = useRef(false);
   /** 顶栏「检测 EFF 更新」按钮的进行中状态 */
   const [effManualChecking, setEffManualChecking] = useState(false);
+  /** 一键更新 EFF 的进行中状态（下载 → 校验 → 备份替换） */
+  const [effUpdating, setEffUpdating] = useState(false);
   const [effImport, setEffImport] = useState<{
     path: string;
     name: string;
@@ -1185,6 +1198,40 @@ function App() {
     }
   }
 
+  /** 一键更新 EFF 加载器：后端下载最新 dll 包、校验版本、备份旧文件后替换（保留 eff.ini 与 Mods） */
+  async function handleEffApplyUpdate() {
+    if (effUpdating) return;
+    setError("");
+    setMsg("");
+    setEffUpdating(true);
+    try {
+      const res = await invoke<EffApplyResult>("eff_apply_update", { id: "endfield" });
+      await refreshEffState();
+      setEffLatest((prev) =>
+        prev
+          ? {
+              ...prev,
+              installedVersion: res.installedVersion,
+              latestVersion: res.latestVersion,
+              hasUpdate: false,
+            }
+          : prev,
+      );
+      setEffUpdate(null);
+      try {
+        // 已更新完，旧的「已提醒」标记不再需要
+        localStorage.removeItem("emm.eff.update_dismissed");
+      } catch {
+        /* ignore */
+      }
+      setMsg(res.message);
+    } catch (e) {
+      setError(`更新 EFF 失败：${String(e)}`);
+    } finally {
+      setEffUpdating(false);
+    }
+  }
+
   /** 主动展示 EFF 须知悬浮窗：终身一次（弹出即写标记，之后靠顶栏按钮手动查看）。
    *  用户在须知窗口勾选「不再自动提示」后（emm.eff.notes_dismiss_auto），永远不再自动弹出。 */
   function openEffNotesOnce() {
@@ -1990,6 +2037,8 @@ function App() {
               onSaveLaunchConfig={handleSaveLaunchConfig}
               effState={activeGameId === "endfield" ? effState : null}
               effLatest={activeGameId === "endfield" ? effLatest : null}
+              effUpdating={effUpdating}
+              onEffApplyUpdate={() => void handleEffApplyUpdate()}
               onEffSetRepo={() => void handleEffChooseRepo(false)}
               onEffEnableJunctions={() => void handleEffEnableJunctions()}
               onEffMigrate={() => void handleEffMigrate(false)}
@@ -2177,8 +2226,9 @@ function App() {
                 。EFF 是终末地的 Mod 加载器，建议更新到最新版本以获得修复与兼容性改进。
               </p>
               <p>
-                <strong>注意：</strong>更新 EFF 可能会重置 <code>plugin\eff.ini</code>
-                （目录联接开关等配置）。更新后回到本管理器会自动提示重新开启目录联接。
+                <strong>一键更新：</strong>由管理器下载官方 dll 包，校验版本后备份旧 <code>eff.dll</code> 并替换；
+                <strong>保留现有 <code>plugin\eff.ini</code> 与 Mods</strong>（目录联接等配置不会被重置），更新完成后重启游戏生效。
+                也可以点「打开发布页」手动下载安装。
               </p>
               {effUpdate.notes && (
                 <pre className="update-modal-notes">{effUpdate.notes}</pre>
@@ -2186,22 +2236,24 @@ function App() {
             </div>
             <div className="modal-foot exit-foot">
               <div className="modal-actions">
-                <button onClick={dismissEffUpdate}>稍后再说</button>
+                <button onClick={dismissEffUpdate} disabled={effUpdating}>
+                  稍后再说
+                </button>
                 <button
                   onClick={() => {
                     openUrl(effUpdate.releaseUrl).catch(() => {});
                   }}
+                  disabled={effUpdating}
                 >
                   打开发布页
                 </button>
                 <button
                   className="primary"
-                  onClick={() => {
-                    openUrl(effUpdate.downloadUrl).catch(() => {});
-                  }}
-                  title={effUpdate.downloadUrl}
+                  onClick={() => void handleEffApplyUpdate()}
+                  disabled={effUpdating}
+                  title="自动下载并替换 EFF 加载器组件（保留 eff.ini 与 Mods）"
                 >
-                  ⬇ 下载 EFF
+                  {effUpdating ? "⏳ 正在更新…" : "⬆ 一键更新 EFF"}
                 </button>
               </div>
             </div>
@@ -7254,6 +7306,8 @@ function SettingsView({
   onSaveLaunchConfig,
   effState,
   effLatest,
+  effUpdating,
+  onEffApplyUpdate,
   onEffSetRepo,
   onEffEnableJunctions,
   onEffMigrate,
@@ -7295,6 +7349,10 @@ function SettingsView({
   effState: EffState | null;
   /** 终末地：最近一次 EFF 加载器更新检查结果（null = 尚未检查/非终末地） */
   effLatest: EffUpdateInfo | null;
+  /** 终末地：EFF 一键更新进行中 */
+  effUpdating: boolean;
+  /** 终末地：一键更新 EFF 加载器 */
+  onEffApplyUpdate: () => void;
   /** 终末地：设置/更改 EFF 仓库 */
   onEffSetRepo: () => void;
   /** 终末地：写入 eff.ini 开启目录联接 */
@@ -7530,12 +7588,11 @@ function SettingsView({
               {effLatest?.hasUpdate && (
                 <button
                   className="panel-btn"
-                  onClick={() => {
-                    openUrl(effLatest.downloadUrl).catch(() => {});
-                  }}
-                  title={effLatest.downloadUrl}
+                  onClick={onEffApplyUpdate}
+                  disabled={effUpdating}
+                  title="自动下载并替换 EFF 加载器组件（保留 eff.ini 与 Mods）"
                 >
-                  ⬇ 下载更新
+                  {effUpdating ? "⏳ 更新中…" : "⬆ 一键更新"}
                 </button>
               )}
             </div>
