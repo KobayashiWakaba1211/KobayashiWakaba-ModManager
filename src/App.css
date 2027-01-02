@@ -4382,6 +4382,15 @@ html[data-theme="light"] .toast {
   border-color: #60a5fa !important;
   background: rgba(59, 130, 246, 0.12) !important;
 }
+/* 顶栏：EFF 更新主动检测按钮（与「必看」并排，绿色区分） */
+.eff-update-btn {
+  border-color: rgba(74, 222, 128, 0.5) !important;
+  color: #86efac !important;
+}
+.eff-update-btn:hover {
+  border-color: var(--ok) !important;
+  background: rgba(74, 222, 128, 0.12) !important;
+}
 
 /* 角色筛选：双加载器（警示色 chip） */
 .sort-chip.dual-chip {

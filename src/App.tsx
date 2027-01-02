@@ -304,6 +304,8 @@ function App() {
   const [effUpdate, setEffUpdate] = useState<EffUpdateInfo | null>(null);
   /** 本次启动是否已检查过 EFF 更新：同一次运行只查一次（含启动即为终末地的情况） */
   const effUpdateChecked = useRef(false);
+  /** 顶栏「检测 EFF 更新」按钮的进行中状态 */
+  const [effManualChecking, setEffManualChecking] = useState(false);
   const [effImport, setEffImport] = useState<{
     path: string;
     name: string;
@@ -1161,6 +1163,28 @@ function App() {
     setEffUpdate(null);
   }
 
+  /** 顶栏「检测 EFF 更新」按钮：用户主动触发的兜底检测，不受自动检测的一次性守卫与「稍后再说」标记限制 */
+  async function handleEffUpdateCheck() {
+    if (effManualChecking) return;
+    setEffManualChecking(true);
+    try {
+      const info = await invoke<EffUpdateInfo>("check_eff_update", { id: "endfield" });
+      setEffLatest(info);
+      if (info.hasUpdate) {
+        // 主动检测：无论之前是否点过「稍后再说」，都弹窗告知
+        setEffUpdate(info);
+      } else if (!info.installedVersion) {
+        setMsg(`未检测到已安装的 EFF 版本，最新版本为 v${info.latestVersion}`);
+      } else {
+        setMsg(`EFF 已是最新版本（v${info.installedVersion}）`);
+      }
+    } catch (e) {
+      setError(`检查 EFF 更新失败：${String(e)}`);
+    } finally {
+      setEffManualChecking(false);
+    }
+  }
+
   /** 主动展示 EFF 须知悬浮窗：终身一次（弹出即写标记，之后靠顶栏按钮手动查看）。
    *  用户在须知窗口勾选「不再自动提示」后（emm.eff.notes_dismiss_auto），永远不再自动弹出。 */
   function openEffNotesOnce() {
@@ -1700,13 +1724,23 @@ function App() {
           打开悬浮窗
         </button>
         {activeGameId === "endfield" && (
-          <button
-            className="eff-notes-btn"
-            title="EFF 加载器的使用须知与注意事项（置顶悬浮窗）"
-            onClick={() => invoke("eff_open_notes").catch((e) => setError(String(e)))}
-          >
-            📖 终末地 EFF 模组必看
-          </button>
+          <>
+            <button
+              className="eff-notes-btn"
+              title="EFF 加载器的使用须知与注意事项（置顶悬浮窗）"
+              onClick={() => invoke("eff_open_notes").catch((e) => setError(String(e)))}
+            >
+              📖 终末地 EFF 模组必看
+            </button>
+            <button
+              className="eff-notes-btn eff-update-btn"
+              disabled={effManualChecking}
+              title="主动检测 EFF 加载器是否有新版本（GitHub：ssice-a/EFF），用于自动检测失败时兜底"
+              onClick={() => void handleEffUpdateCheck()}
+            >
+              {effManualChecking ? "⏳ 检测中…" : "🔄 检测 EFF 更新"}
+            </button>
+          </>
         )}
       </header>
 
