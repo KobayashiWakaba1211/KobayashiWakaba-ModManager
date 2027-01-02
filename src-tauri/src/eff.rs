@@ -39,6 +39,8 @@ pub struct EffState {
     pub unmanaged: Vec<String>,
     /// 生效目录中指向 EFF 仓库的目录联接数量（用于发现 eff.ini 被 EFF 更新重置）
     pub active_links: usize,
+    /// 当前已安装的 EFF 版本（读取 plugin/eff.dll 版本资源，未检测到为空）
+    pub eff_version: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -197,7 +199,7 @@ fn active_dir(game: &Game) -> Option<PathBuf> {
     resolve_active(game).0.map(PathBuf::from)
 }
 
-fn plugin_dir(game: &Game) -> Option<PathBuf> {
+pub(crate) fn plugin_dir(game: &Game) -> Option<PathBuf> {
     active_dir(game).and_then(|a| a.parent().map(Path::to_path_buf))
 }
 
@@ -287,6 +289,7 @@ pub fn state(game: &Game) -> EffState {
         setup_ignored: game.eff_setup_ignored,
         unmanaged: list_unmanaged(active_path.as_deref()),
         active_links: count_active_links(active_path.as_deref(), &game.eff_repo),
+        eff_version: crate::eff_update::installed_version(game),
     }
 }
 

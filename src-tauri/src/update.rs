@@ -28,7 +28,7 @@ pub struct UpdateInfo {
 }
 
 /// "v0.1.2" / "0.1.2" / "0.1.2-beta" → (0, 1, 2)；解析失败返回 None
-fn parse_version(s: &str) -> Option<(u32, u32, u32)> {
+pub(crate) fn parse_version(s: &str) -> Option<(u32, u32, u32)> {
     let t = s.trim().trim_start_matches(['v', 'V']);
     let core = t.split(['-', '+']).next().unwrap_or(t);
     let mut it = core.split('.');

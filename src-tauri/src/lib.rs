@@ -2,6 +2,7 @@ mod characters;
 mod character_match;
 mod config;
 mod eff;
+mod eff_update;
 mod gallery;
 mod hotkeys;
 mod image_preview;
@@ -1988,6 +1989,16 @@ fn eff_delete_mod(id: String, character: String, name: String) -> Result<(), Str
     Ok(())
 }
 
+/// 检查 EFF 加载器更新：读取已安装 eff.dll 版本并与 GitHub 最新 Release 比较
+#[tauri::command]
+async fn check_eff_update(id: String) -> Result<eff_update::EffUpdateInfo, String> {
+    let game = {
+        let cfg = load_config();
+        eff_game(&cfg, &id)?.clone()
+    };
+    eff_update::check(&game).await
+}
+
 /// 某游戏固化内置角色名（用于 EFF 移动目标列表：仓库里还没有文件夹的角色也可作为目标）
 #[tauri::command]
 fn get_builtin_characters(game_id: String) -> Vec<String> {
@@ -2167,6 +2178,7 @@ pub fn run() {
             eff_open_folder,
             eff_save_cover,
             eff_open_image,
+            check_eff_update,
             eff::eff_open_notes,
             overlay::open_overlay,
             overlay::hide_overlay,

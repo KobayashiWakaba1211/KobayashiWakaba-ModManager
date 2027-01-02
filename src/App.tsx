@@ -186,6 +186,19 @@ type EffState = {
   unmanaged: string[];
   /** 生效目录中指向 EFF 仓库的目录联接数量 */
   active_links: number;
+  /** 当前已安装的 EFF 版本（读取 plugin/eff.dll 版本资源，未检测到为空） */
+  eff_version: string;
+};
+
+/** 检查 EFF 加载器更新接口的返回结构（check_eff_update 命令） */
+type EffUpdateInfo = {
+  installedVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  releaseUrl: string;
+  downloadUrl: string;
+  publishedAt: string;
+  notes: string;
 };
 
 type EffImportAnalysis = {
@@ -286,6 +299,10 @@ function App() {
   const [effSetupOpen, setEffSetupOpen] = useState(false);
   const effSetupChecked = useRef(false);
   const junctionResetPrompted = useRef(false);
+  /** EFF 加载器更新信息（切到终末地且已配置 EFF 仓库时自动检查） */
+  const [effLatest, setEffLatest] = useState<EffUpdateInfo | null>(null);
+  const [effUpdate, setEffUpdate] = useState<EffUpdateInfo | null>(null);
+  const effUpdateChecking = useRef(false);
   const [effImport, setEffImport] = useState<{
     path: string;
     name: string;
@@ -803,7 +820,11 @@ function App() {
     if (activeGameId !== "endfield") return;
     void (async () => {
       const st = await refreshEffState();
-      if (st?.configured) openEffNotesOnce();
+      if (st?.configured) {
+        openEffNotesOnce();
+        // 每次切到终末地且已配置 EFF 仓库时，同步检查 EFF 加载器更新
+        void checkEffUpdate();
+      }
       // EFF 更新可能重置 eff.ini：联接还在但 allow_mod_junctions 被关掉时提示重新开启
       if (
         st &&
@@ -1099,6 +1120,45 @@ function App() {
     } catch {
       return null;
     }
+  }
+
+  /** 检查 EFF 加载器更新：已装版本来自 plugin/eff.dll，最新版来自 GitHub（ssice-a/EFF）。
+   *  同一组「已装版本 → 最新版本」只弹窗提醒一次；网络失败/限流时静默跳过，不打扰切换游戏。 */
+  async function checkEffUpdate() {
+    if (effUpdateChecking.current) return;
+    effUpdateChecking.current = true;
+    try {
+      const info = await invoke<EffUpdateInfo>("check_eff_update", { id: "endfield" });
+      setEffLatest(info);
+      if (!info.hasUpdate) return;
+      const key = `${info.installedVersion}->${info.latestVersion}`;
+      let dismissed = false;
+      try {
+        dismissed = localStorage.getItem("emm.eff.update_dismissed") === key;
+      } catch {
+        /* localStorage 不可用时按未提醒过处理 */
+      }
+      if (!dismissed) setEffUpdate(info);
+    } catch {
+      /* 网络不可用 / GitHub 限流：静默忽略，下次切换游戏再试 */
+    } finally {
+      effUpdateChecking.current = false;
+    }
+  }
+
+  /** 关闭 EFF 更新弹窗并记住这组版本，不再重复提醒 */
+  function dismissEffUpdate() {
+    if (effUpdate) {
+      try {
+        localStorage.setItem(
+          "emm.eff.update_dismissed",
+          `${effUpdate.installedVersion}->${effUpdate.latestVersion}`,
+        );
+      } catch {
+        /* ignore */
+      }
+    }
+    setEffUpdate(null);
   }
 
   /** 主动展示 EFF 须知悬浮窗：终身一次（弹出即写标记，之后靠顶栏按钮手动查看）。
@@ -1895,6 +1955,7 @@ function App() {
               launchConfig={launchConfig}
               onSaveLaunchConfig={handleSaveLaunchConfig}
               effState={activeGameId === "endfield" ? effState : null}
+              effLatest={activeGameId === "endfield" ? effLatest : null}
               onEffSetRepo={() => void handleEffChooseRepo(false)}
               onEffEnableJunctions={() => void handleEffEnableJunctions()}
               onEffMigrate={() => void handleEffMigrate(false)}
@@ -2061,6 +2122,52 @@ function App() {
                   title={startupUpdate.downloadUrl}
                 >
                   ⬇ 下载安装包
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 切到终末地时发现 EFF 加载器新版本 */}
+      {effUpdate && (
+        <div className="modal-overlay" onClick={dismissEffUpdate}>
+          <div className="modal update-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-head">
+              <h3>🧩 发现新版 EFF v{effUpdate.latestVersion}</h3>
+            </div>
+            <div className="exit-body">
+              <p>
+                已安装 EFF v{effUpdate.installedVersion || "未知"}
+                {effUpdate.publishedAt && ` · 新版发布于 ${effUpdate.publishedAt}`}
+                。EFF 是终末地的 Mod 加载器，建议更新到最新版本以获得修复与兼容性改进。
+              </p>
+              <p>
+                <strong>注意：</strong>更新 EFF 可能会重置 <code>plugin\eff.ini</code>
+                （目录联接开关等配置）。更新后回到本管理器会自动提示重新开启目录联接。
+              </p>
+              {effUpdate.notes && (
+                <pre className="update-modal-notes">{effUpdate.notes}</pre>
+              )}
+            </div>
+            <div className="modal-foot exit-foot">
+              <div className="modal-actions">
+                <button onClick={dismissEffUpdate}>稍后再说</button>
+                <button
+                  onClick={() => {
+                    openUrl(effUpdate.releaseUrl).catch(() => {});
+                  }}
+                >
+                  打开发布页
+                </button>
+                <button
+                  className="primary"
+                  onClick={() => {
+                    openUrl(effUpdate.downloadUrl).catch(() => {});
+                  }}
+                  title={effUpdate.downloadUrl}
+                >
+                  ⬇ 下载 EFF
                 </button>
               </div>
             </div>
@@ -7112,6 +7219,7 @@ function SettingsView({
   launchConfig,
   onSaveLaunchConfig,
   effState,
+  effLatest,
   onEffSetRepo,
   onEffEnableJunctions,
   onEffMigrate,
@@ -7151,6 +7259,8 @@ function SettingsView({
   }) => void;
   /** 终末地：EFF 状态（null = 当前游戏不是终末地） */
   effState: EffState | null;
+  /** 终末地：最近一次 EFF 加载器更新检查结果（null = 尚未检查/非终末地） */
+  effLatest: EffUpdateInfo | null;
   /** 终末地：设置/更改 EFF 仓库 */
   onEffSetRepo: () => void;
   /** 终末地：写入 eff.ini 开启目录联接 */
@@ -7375,6 +7485,24 @@ function SettingsView({
               <span className="download-dir-label">目录联接功能：<strong>{effState.junction_enabled ? "已开启（allow_mod_junctions=true）" : "未开启"}</strong></span>
               {!effState.junction_enabled && (
                 <button className="panel-btn" onClick={onEffEnableJunctions} disabled={!effState.eff_ini}>写入 eff.ini 开启</button>
+              )}
+            </div>
+            <div className="persist-row download-dir-row">
+              <span className="download-dir-label">
+                EFF 版本：
+                <strong>{effState.eff_version ? `v${effState.eff_version}` : "未检测到"}</strong>
+                {effLatest?.hasUpdate && `（最新 v${effLatest.latestVersion}，可更新）`}
+              </span>
+              {effLatest?.hasUpdate && (
+                <button
+                  className="panel-btn"
+                  onClick={() => {
+                    openUrl(effLatest.downloadUrl).catch(() => {});
+                  }}
+                  title={effLatest.downloadUrl}
+                >
+                  ⬇ 下载更新
+                </button>
               )}
             </div>
             {effState.unmanaged.length > 0 && (
