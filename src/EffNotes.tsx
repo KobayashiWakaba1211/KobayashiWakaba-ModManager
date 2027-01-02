@@ -146,7 +146,7 @@ export default function EffNotes() {
           <h3>角色识别与缩略图</h3>
           <ul>
             <li>角色由 Mod <strong>内容</strong>（mod.ini 中的游戏资源路径）自动识别，不依赖文件夹名；识别不了的会放进「未识别」，可导入时手动指定；</li>
-            <li>EFF 仓库不生成缩略图：角色封面直接复用 XXMI 同名角色的封面，Mod 自带的 <code>preview</code> 图会直接显示。</li>
+            <li>EFF 仓库不单独生成角色封面，角色缩略图复用 XXMI 同名角色的封面；Mod 缩略图可拖入图片或 Ctrl+V 粘贴自定义（保存为仓库内的 <code>_cover.png</code>），未自定义时显示 Mod 自带的 <code>preview</code> 图。</li>
           </ul>
         </section>
       </div>

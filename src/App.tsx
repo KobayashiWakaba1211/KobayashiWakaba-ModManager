@@ -6795,7 +6795,7 @@ function AboutView() {
   const REPO_URL = "https://github.com/KobayashiWakaba1211/KobayashiWakaba-ModManager";
   // 版本号从运行时读取（tauri.conf.json 的 version），避免手动同步遗漏；
   // 读取失败时回退到打包时的常量（tauri build 会注入 TAURI_ENV_* ？不可靠，故再留一份手写兜底）
-  const FALLBACK_VERSION = "0.6.1";
+  const FALLBACK_VERSION = "0.6.2";
   const [appVersion, setAppVersion] = useState(FALLBACK_VERSION);
 
   // 完整许可清单：悬浮预览 + 点击打开 txt
@@ -7001,6 +7001,29 @@ function AboutView() {
         {/* 更新日志 */}
         <section className="about-section">
           <h3 className="settings-section-title">更新日志</h3>
+          <div className="about-card">
+            <p className="about-text">
+              <strong>v0.6.2（EFF 更新接管与目录联接兜底）</strong>
+            </p>
+            <ul className="about-list">
+              <li>
+                EFF 支持<strong>一键更新</strong>：在更新弹窗或设置页点击即可从官方 Release 下载并替换加载器组件，
+                校验包内版本后写入，<strong>保留现有 plugin\eff.ini、mods 与 state.ini</strong>，旧文件备份为
+                <code> *.emm-backup</code>，游戏运行中会拒绝更新；
+              </li>
+              <li>
+                切换到终末地时（每次启动一次）<strong>自动检查 EFF 更新</strong>，有新版本弹窗提示，检测失败在底部提示；
+                顶栏新增「🔄 检测 EFF 更新」按钮可随时主动检测；
+              </li>
+              <li>
+                设置页「目录联接功能」改为<strong>开关</strong>，可随时开启或关闭 <code>allow_mod_junctions</code>
+                （修改前备份）；检测到 EFF 更新重置该开关且存在联接时会弹窗提示重新开启；
+              </li>
+              <li>
+                内置<strong>原神角色缩略图</strong>（69 个角色），随包自动补齐缺失的角色封面，已有封面不覆盖。
+              </li>
+            </ul>
+          </div>
           <div className="about-card">
             <p className="about-text">
               <strong>v0.6.1（EFF 模组管理补全）</strong>
