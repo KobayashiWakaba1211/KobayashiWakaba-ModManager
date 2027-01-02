@@ -299,10 +299,11 @@ function App() {
   const [effSetupOpen, setEffSetupOpen] = useState(false);
   const effSetupChecked = useRef(false);
   const junctionResetPrompted = useRef(false);
-  /** EFF 加载器更新信息（切到终末地且已配置 EFF 仓库时自动检查） */
+  /** EFF 加载器更新信息（每次启动后首次到终末地、且已配置 EFF 仓库时自动检查一次） */
   const [effLatest, setEffLatest] = useState<EffUpdateInfo | null>(null);
   const [effUpdate, setEffUpdate] = useState<EffUpdateInfo | null>(null);
-  const effUpdateChecking = useRef(false);
+  /** 本次启动是否已检查过 EFF 更新：同一次运行只查一次（含启动即为终末地的情况） */
+  const effUpdateChecked = useRef(false);
   const [effImport, setEffImport] = useState<{
     path: string;
     name: string;
@@ -822,7 +823,7 @@ function App() {
       const st = await refreshEffState();
       if (st?.configured) {
         openEffNotesOnce();
-        // 每次切到终末地且已配置 EFF 仓库时，同步检查 EFF 加载器更新
+        // 本次启动后首次切到终末地（含启动时就在终末地）且已配置 EFF 仓库时，检查一次 EFF 加载器更新
         void checkEffUpdate();
       }
       // EFF 更新可能重置 eff.ini：联接还在但 allow_mod_junctions 被关掉时提示重新开启
@@ -1123,10 +1124,11 @@ function App() {
   }
 
   /** 检查 EFF 加载器更新：已装版本来自 plugin/eff.dll，最新版来自 GitHub（ssice-a/EFF）。
-   *  同一组「已装版本 → 最新版本」只弹窗提醒一次；网络失败/限流时静默跳过，不打扰切换游戏。 */
+   *  每次启动只检查一次（启动即为终末地则自动触发，否则在首次切到终末地时触发）；
+   *  同一组「已装版本 → 最新版本」只弹窗提醒一次；检测失败时用底部提示窗告知（与管理器更新检测一致）。 */
   async function checkEffUpdate() {
-    if (effUpdateChecking.current) return;
-    effUpdateChecking.current = true;
+    if (effUpdateChecked.current) return;
+    effUpdateChecked.current = true;
     try {
       const info = await invoke<EffUpdateInfo>("check_eff_update", { id: "endfield" });
       setEffLatest(info);
@@ -1139,10 +1141,8 @@ function App() {
         /* localStorage 不可用时按未提醒过处理 */
       }
       if (!dismissed) setEffUpdate(info);
-    } catch {
-      /* 网络不可用 / GitHub 限流：静默忽略，下次切换游戏再试 */
-    } finally {
-      effUpdateChecking.current = false;
+    } catch (e) {
+      setError(`检查更新失败（已跳过）：${String(e)}`);
     }
   }
 
