@@ -184,6 +184,8 @@ type EffState = {
   eff_ini: string;
   setup_ignored: boolean;
   unmanaged: string[];
+  /** 生效目录中指向 EFF 仓库的目录联接数量 */
+  active_links: number;
 };
 
 type EffImportAnalysis = {
@@ -283,6 +285,7 @@ function App() {
   const [effState, setEffState] = useState<EffState | null>(null);
   const [effSetupOpen, setEffSetupOpen] = useState(false);
   const effSetupChecked = useRef(false);
+  const junctionResetPrompted = useRef(false);
   const [effImport, setEffImport] = useState<{
     path: string;
     name: string;
@@ -801,6 +804,31 @@ function App() {
     void (async () => {
       const st = await refreshEffState();
       if (st?.configured) openEffNotesOnce();
+      // EFF 更新可能重置 eff.ini：联接还在但 allow_mod_junctions 被关掉时提示重新开启
+      if (
+        st &&
+        st.configured &&
+        !st.junction_enabled &&
+        st.active_links > 0 &&
+        !junctionResetPrompted.current
+      ) {
+        junctionResetPrompted.current = true;
+        const ok = await confirm(
+          `检测到 EFF 的目录联接功能已关闭（plugin\\eff.ini 中 allow_mod_junctions=false，常见于更新 EFF 后配置文件被重置）。\n\n生效目录中现有 ${st.active_links} 个指向 EFF 仓库的目录联接，关闭期间 EFF 不会加载它们。\n\n是否允许管理器重新把 allow_mod_junctions 设为 true？修改后在游戏内按 F10 或重启游戏生效。`,
+          { title: "目录联接功能被关闭", kind: "warning", okLabel: "重新开启", cancelLabel: "暂不开启" },
+        );
+        if (!ok) {
+          setMsg("目录联接未开启：EFF 不会加载仓库中的 Mod，可在「系统设置 → EFF 模组」重新开启");
+          return;
+        }
+        try {
+          const next = await invoke<EffState>("eff_enable_junctions", { id: "endfield" });
+          setEffState(next);
+          setMsg("已重新开启 EFF 目录联接（游戏内按 F10 或重启后生效）");
+        } catch (e) {
+          setError(`写入 eff.ini 失败：${String(e)}`);
+        }
+      }
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeGameId]);

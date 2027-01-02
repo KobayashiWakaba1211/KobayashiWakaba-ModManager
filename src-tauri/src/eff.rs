@@ -37,6 +37,8 @@ pub struct EffState {
     pub setup_ignored: bool,
     /// 生效目录中尚未纳管的实体 Mod 文件夹名
     pub unmanaged: Vec<String>,
+    /// 生效目录中指向 EFF 仓库的目录联接数量（用于发现 eff.ini 被 EFF 更新重置）
+    pub active_links: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -242,6 +244,32 @@ fn list_unmanaged(active: Option<&Path>) -> Vec<String> {
     out
 }
 
+fn count_active_links(active: Option<&Path>, repo: &str) -> usize {
+    let repo_trimmed = repo.trim();
+    if repo_trimmed.is_empty() {
+        return 0;
+    }
+    let Some(active) = active else { return 0 };
+    let Ok(repo_canon) = fs::canonicalize(repo_trimmed) else { return 0 };
+    let Ok(entries) = fs::read_dir(active) else { return 0 };
+    let mut count = 0;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&p) else { continue };
+        if !is_link(&meta) {
+            continue;
+        }
+        if let Ok(Some(target)) = crate::pak::junction::read_junction_target(&p) {
+            if let Ok(t) = fs::canonicalize(&target) {
+                if t.starts_with(&repo_canon) {
+                    count += 1;
+                }
+            }
+        }
+    }
+    count
+}
+
 /// 读取当前状态（不修改任何配置）
 pub fn state(game: &Game) -> EffState {
     let (active, active_auto) = resolve_active(game);
@@ -258,6 +286,7 @@ pub fn state(game: &Game) -> EffState {
         eff_ini: ini.to_string_lossy().to_string(),
         setup_ignored: game.eff_setup_ignored,
         unmanaged: list_unmanaged(active_path.as_deref()),
+        active_links: count_active_links(active_path.as_deref(), &game.eff_repo),
     }
 }
 
@@ -1539,6 +1568,32 @@ mod tests {
         assert!(delete_mod(&game, "祀", mod_name).is_err());
         assert!(src.is_dir());
         assert!(junction_points_to(&active.join(mod_name), &other));
+        Ok(())
+    }
+
+    #[test]
+    fn state_counts_active_links_when_junctions_reset() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let repo = tmp.path().join("eff-repo");
+        let plugin = tmp.path().join("plugin");
+        let active = plugin.join("mods");
+        fs::create_dir_all(&active)?;
+        let mod_name = "Link Mod";
+        write_eff_mod(&repo.join("祀").join(mod_name), "girl/siyin")?;
+        let game = test_eff_game(&repo, &active);
+        toggle(&game, "祀", mod_name, true)?;
+        // 模拟 EFF 更新把 allow_mod_junctions 重置为 false
+        fs::write(
+            plugin.join("eff.ini"),
+            "[Hotkeys]\r\nreload=F10\r\n\r\n[Compatibility]\r\nallow_mod_junctions=false\r\n",
+        )?;
+        let st = state(&game);
+        assert!(!st.junction_enabled);
+        assert_eq!(st.active_links, 1);
+        enable_junctions(&game)?;
+        let st = state(&game);
+        assert!(st.junction_enabled);
+        assert_eq!(st.active_links, 1);
         Ok(())
     }
 }
