@@ -323,13 +323,17 @@ pub fn set_active(game: &mut Game, active: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// 在用户确认后，写入 `plugin/eff.ini` 的 `[Compatibility] allow_mod_junctions=true`（改前备份）
-pub fn enable_junctions(game: &Game) -> Result<(), String> {
+/// 在用户确认后，写入 `plugin/eff.ini` 的 `[Compatibility] allow_mod_junctions=<enabled>`（改前备份）
+pub fn set_junctions(game: &Game, enabled: bool) -> Result<(), String> {
     let Some(ini) = eff_ini_path(game) else {
         return Err("未能检测到 EFF 生效目录（plugin\\mods），请先在系统设置中选择".into());
     };
     if !ini.is_file() {
         return Err(format!("未找到 EFF 配置文件：{}", ini.display()));
+    }
+    // 已是目标状态时不重复写入，也不额外产生备份
+    if read_junction_enabled(&ini) == enabled {
+        return Ok(());
     }
     let original = fs::read_to_string(&ini).map_err(|e| format!("读取 eff.ini 失败: {e}"))?;
     let newline = if original.contains("\r\n") { "\r\n" } else { "\n" };
@@ -364,21 +368,21 @@ pub fn enable_junctions(game: &Game) -> Result<(), String> {
             if let Some((k, _)) = t.split_once('=') {
                 if k.trim().eq_ignore_ascii_case("allow_mod_junctions") {
                     let indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
-                    *line = format!("{indent}allow_mod_junctions=true");
+                    *line = format!("{indent}allow_mod_junctions={enabled}");
                     replaced = true;
                     break;
                 }
             }
         }
         if !replaced {
-            lines.insert(start + 1, "allow_mod_junctions=true".to_string());
+            lines.insert(start + 1, format!("allow_mod_junctions={enabled}"));
         }
     } else {
         if lines.last().is_some_and(|l| !l.trim().is_empty()) {
             lines.push(String::new());
         }
         lines.push("[Compatibility]".to_string());
-        lines.push("allow_mod_junctions=true".to_string());
+        lines.push(format!("allow_mod_junctions={enabled}"));
         lines.push(String::new());
     }
 
@@ -392,6 +396,11 @@ pub fn enable_junctions(game: &Game) -> Result<(), String> {
     }
     fs::write(&ini, result).map_err(|e| format!("写入 eff.ini 失败: {e}"))?;
     Ok(())
+}
+
+/// 开启目录联接（`set_junctions(game, true)` 的便捷包装）
+pub fn enable_junctions(game: &Game) -> Result<(), String> {
+    set_junctions(game, true)
 }
 
 // ===== 目录联接 =====
@@ -1426,6 +1435,39 @@ mod tests {
         assert!(updated.contains("legacy_lua_panels=false"));
         assert!(updated.contains("detailed=false"));
         assert!(plugin.join("eff.ini.emm-backup").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn set_junctions_toggles_allow_mod_junctions_both_ways() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let plugin = tmp.path().join("plugin");
+        let active = plugin.join("mods");
+        fs::create_dir_all(&active)?;
+        let ini = plugin.join("eff.ini");
+        fs::write(&ini, "[Compatibility]\r\nlegacy_lua_panels=false\r\nallow_mod_junctions=true\r\n\r\n[Diagnostics]\r\ndetailed=false\r\n")?;
+        let game = test_eff_game(&tmp.path().join("repo"), &active);
+        assert!(state(&game).junction_enabled);
+        // 关闭：写入 false，其他配置原样保留
+        set_junctions(&game, false)?;
+        assert!(!state(&game).junction_enabled);
+        let text = fs::read_to_string(&ini)?;
+        assert!(text.contains("allow_mod_junctions=false"));
+        assert!(text.contains("legacy_lua_panels=false"));
+        assert!(text.contains("detailed=false"));
+        // 备份保存的是首次修改前的配置（true），之后不会被覆盖
+        let backup = fs::read_to_string(plugin.join("eff.ini.emm-backup"))?;
+        assert!(backup.contains("allow_mod_junctions=true"));
+        // 已是目标状态时幂等
+        let before = fs::read_to_string(&ini)?;
+        set_junctions(&game, false)?;
+        assert_eq!(fs::read_to_string(&ini)?, before);
+        // 重新开启
+        set_junctions(&game, true)?;
+        assert!(state(&game).junction_enabled);
+        let text = fs::read_to_string(&ini)?;
+        assert!(text.contains("allow_mod_junctions=true"));
+        assert!(text.contains("detailed=false"));
         Ok(())
     }
 

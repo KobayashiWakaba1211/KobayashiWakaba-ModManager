@@ -315,6 +315,8 @@ function App() {
   const [effUpdate, setEffUpdate] = useState<EffUpdateInfo | null>(null);
   /** 本次启动是否已检查过 EFF 更新：同一次运行只查一次（含启动即为终末地的情况） */
   const effUpdateChecked = useRef(false);
+  /** 终末地：设置页目录联接开关写入 eff.ini 进行中 */
+  const [effJunctionBusy, setEffJunctionBusy] = useState(false);
   /** 顶栏「检测 EFF 更新」按钮的进行中状态 */
   const [effManualChecking, setEffManualChecking] = useState(false);
   /** 一键更新 EFF 的进行中状态（下载 → 校验 → 备份替换） */
@@ -1336,20 +1338,35 @@ function App() {
     }
   }
 
-  /** 用户确认后写入 eff.ini 开启目录联接 */
-  async function handleEffEnableJunctions() {
+  /** 用户确认后写入 eff.ini 开关目录联接（供设置页开关兜底，如 EFF 更新重置了配置） */
+  async function handleEffToggleJunctions(enabled: boolean) {
+    if (effJunctionBusy) return;
     const ini = effState?.eff_ini || "plugin\\eff.ini";
     const ok = await confirm(
-      `是否允许管理器把以下文件中的 allow_mod_junctions 设为 true？\n${ini}\n\n修改前会备份为 eff.ini.emm-backup。修改后在游戏内按 F10 或重启游戏生效。`,
-      { title: "开启 EFF 目录联接", kind: "info", okLabel: "允许并开启", cancelLabel: "取消" },
+      enabled
+        ? `是否允许管理器把以下文件中的 allow_mod_junctions 设为 true？\n${ini}\n\n修改前会备份为 eff.ini.emm-backup。修改后在游戏内按 F10 或重启游戏生效。`
+        : `是否允许管理器把以下文件中的 allow_mod_junctions 设为 false？\n${ini}\n\n修改前会备份为 eff.ini.emm-backup。关闭后 EFF 将不再加载生效目录中由管理器创建的目录联接（联接本身和仓库中的 Mod 文件不会被删除）。修改后在游戏内按 F10 或重启游戏生效。`,
+      {
+        title: enabled ? "开启 EFF 目录联接" : "关闭 EFF 目录联接",
+        kind: enabled ? "info" : "warning",
+        okLabel: enabled ? "允许并开启" : "允许并关闭",
+        cancelLabel: "取消",
+      },
     );
     if (!ok) return;
+    setEffJunctionBusy(true);
     try {
-      const st = await invoke<EffState>("eff_enable_junctions", { id: "endfield" });
+      const st = await invoke<EffState>("eff_set_junctions", { id: "endfield", enabled });
       setEffState(st);
-      setMsg("已开启 EFF 目录联接（游戏内按 F10 或重启后生效）");
+      setMsg(
+        enabled
+          ? "已开启 EFF 目录联接（游戏内按 F10 或重启后生效）"
+          : "已关闭 EFF 目录联接（游戏内按 F10 或重启后生效；现有联接与 Mod 文件未改动）",
+      );
     } catch (e) {
       setError(String(e));
+    } finally {
+      setEffJunctionBusy(false);
     }
   }
 
@@ -2040,7 +2057,8 @@ function App() {
               effUpdating={effUpdating}
               onEffApplyUpdate={() => void handleEffApplyUpdate()}
               onEffSetRepo={() => void handleEffChooseRepo(false)}
-              onEffEnableJunctions={() => void handleEffEnableJunctions()}
+              effJunctionBusy={effJunctionBusy}
+              onEffToggleJunctions={(enabled) => void handleEffToggleJunctions(enabled)}
               onEffMigrate={() => void handleEffMigrate(false)}
               onEffChooseActive={() => void handleEffChooseActive()}
             />
@@ -7309,7 +7327,8 @@ function SettingsView({
   effUpdating,
   onEffApplyUpdate,
   onEffSetRepo,
-  onEffEnableJunctions,
+  effJunctionBusy,
+  onEffToggleJunctions,
   onEffMigrate,
   onEffChooseActive,
 }: {
@@ -7355,8 +7374,10 @@ function SettingsView({
   onEffApplyUpdate: () => void;
   /** 终末地：设置/更改 EFF 仓库 */
   onEffSetRepo: () => void;
-  /** 终末地：写入 eff.ini 开启目录联接 */
-  onEffEnableJunctions: () => void;
+  /** 终末地：设置页目录联接开关写入 eff.ini 进行中 */
+  effJunctionBusy: boolean;
+  /** 终末地：开关目录联接（写入 eff.ini 的 allow_mod_junctions，带确认与备份） */
+  onEffToggleJunctions: (enabled: boolean) => void;
   /** 终末地：迁移生效目录中的实体 EFF Mod */
   onEffMigrate: () => void;
   /** 终末地：手动指定 EFF 生效目录 */
@@ -7574,10 +7595,28 @@ function SettingsView({
               <button className="panel-btn" onClick={onEffChooseActive}>📁 选择</button>
             </div>
             <div className="persist-row download-dir-row">
-              <span className="download-dir-label">目录联接功能：<strong>{effState.junction_enabled ? "已开启（allow_mod_junctions=true）" : "未开启"}</strong></span>
-              {!effState.junction_enabled && (
-                <button className="panel-btn" onClick={onEffEnableJunctions} disabled={!effState.eff_ini}>写入 eff.ini 开启</button>
-              )}
+              <span className="download-dir-label">
+                目录联接功能：
+                <strong>{effState.junction_enabled ? "已开启（allow_mod_junctions=true）" : "已关闭（allow_mod_junctions=false）"}</strong>
+              </span>
+              <label
+                className="eff-junction-switch"
+                title={
+                  effState.eff_ini
+                    ? `开关会写入 ${effState.eff_ini} 中的 allow_mod_junctions（修改前自动备份为 eff.ini.emm-backup；游戏内按 F10 或重启生效）`
+                    : "未找到 EFF 配置文件 plugin\\eff.ini，请先设置 EFF 生效目录"
+                }
+              >
+                <input
+                  type="checkbox"
+                  role="switch"
+                  aria-label="EFF 目录联接功能"
+                  checked={effState.junction_enabled}
+                  disabled={!effState.eff_ini || effJunctionBusy}
+                  onChange={(e) => onEffToggleJunctions(e.target.checked)}
+                />
+                <span className="eff-junction-slider" />
+              </label>
             </div>
             <div className="persist-row download-dir-row">
               <span className="download-dir-label">
@@ -7607,6 +7646,9 @@ function SettingsView({
             )}
             <p className="persist-desc">
               EFF 仓库要求：已存在的独立普通文件夹，不能与生效目录互相包含，也不能放在游戏目录内。启用/停用通过目录联接完成，Mod 实体保留在仓库中；角色缩略图复用 XXMI 同名角色的封面。启用/停用后在游戏内按 <strong>F10</strong> 或重启游戏生效。
+            </p>
+            <p className="persist-desc">
+              「目录联接功能」右侧开关直接改写 <code>plugin\eff.ini</code> 的 <code>allow_mod_junctions</code>（修改前自动备份），用于 EFF 更新重置配置后手动兜底；关闭只改配置开关，不会删除现有联接与 Mod 文件。
             </p>
             {effState.unmanaged.length > 0 && (
               <p className="persist-desc">

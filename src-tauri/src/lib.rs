@@ -1916,6 +1916,15 @@ fn eff_enable_junctions(id: String) -> Result<eff::EffState, String> {
     Ok(eff::state(game))
 }
 
+/// 开关 EFF 目录联接功能：写入 `plugin/eff.ini` 的 `allow_mod_junctions`（改前备份，供设置页兜底）
+#[tauri::command]
+fn eff_set_junctions(id: String, enabled: bool) -> Result<eff::EffState, String> {
+    let cfg = load_config();
+    let game = eff_game(&cfg, &id)?;
+    eff::set_junctions(game, enabled)?;
+    Ok(eff::state(game))
+}
+
 #[tauri::command]
 fn eff_toggle(id: String, character: String, name: String, enabled: bool) -> Result<(), String> {
     let cfg = load_config();
@@ -2181,6 +2190,7 @@ pub fn run() {
             eff_set_active,
             eff_ignore_setup,
             eff_enable_junctions,
+            eff_set_junctions,
             eff_toggle,
             eff_move_mod,
             eff_delete_mod,
